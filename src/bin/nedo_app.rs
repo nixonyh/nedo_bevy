@@ -35,6 +35,8 @@ use nedo_bevy::weights::Weights;
 const SHADER: &str = "shaders/storage_mesh.wesl";
 const GRAB_STIFFNESS: f32 = 20.0;
 const MAX_STEPS_PER_FRAME: usize = 8;
+const WAIT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 /// A mesh drawn from vertex positions in a storage buffer.
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -100,6 +102,8 @@ struct Sim {
     steps_per_frame: usize,
     needs_search: bool,
     grabbing: bool,
+    /// Last submission of the previous frame's steps.
+    in_flight: Option<wgpu::SubmissionIndex>,
 }
 
 /// Materials that bind the solver buffers.
@@ -448,6 +452,22 @@ fn step_sim(
         return;
     };
     let device = render_device.wgpu_device();
+    // Keep at most one frame of steps queued so the GPU never falls
+    // behind the input.
+    if let Some(index) = sim.in_flight.take()
+        && device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: Some(WAIT_TIMEOUT),
+            })
+            .is_err()
+    {
+        error!(
+            "the solver did not finish within {WAIT_TIMEOUT:?}; \
+             pausing"
+        );
+        sim.paused = true;
+    }
     let shift = keys.pressed(KeyCode::ShiftLeft)
         || keys.pressed(KeyCode::ShiftRight);
     let drag = shift && buttons.pressed(MouseButton::Left);
@@ -498,7 +518,7 @@ fn step_sim(
             &mut encoder.begin_compute_pass(&Default::default()),
             sim.needs_search,
         );
-        queue.submit([encoder.finish()]);
+        sim.in_flight = Some(queue.submit([encoder.finish()]));
         sim.needs_search = false;
         sim.steps += 1;
     }
