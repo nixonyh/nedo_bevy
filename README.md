@@ -29,10 +29,10 @@ the GPU):
 
 1. *Cloth on a sphere*, upstream's `sphere.yaml` with one layer: a 51 x 51
    sheet (2,601 vertices) dropped onto a ball on the ground; the ball spins
-   once after two seconds. Upstream uses 15 iterations; the app uses 5, which
-   stayed stable through the whole sequence and takes 2.39 ms per step
-   (median of 1,800 steps), so it runs in real time with room to spare. At 15
-   iterations a step takes 6.5 ms.
+   once after two seconds. Upstream uses 15 iterations (6.9 ms per step). The
+   app uses 8 (3.75 ms, about 0.9x real time). 5 iterations is marginal: one
+   build ran the whole sequence, but a later build whose only change altered
+   floating-point rounding threw the sheet upward after it hit the ground.
 2. *Two layers*, about 0.3x real time at 13 ms per step.
 3. *Jump, low resolution*: the authors' Jump sequence (upstream `jump.yaml`,
    9.6 s, 5 iterations) with the dress decimated from 8,410 to 2,647 vertices

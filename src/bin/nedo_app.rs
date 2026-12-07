@@ -15,63 +15,22 @@ use bevy::camera::visibility::NoFrustumCulling;
 use bevy::input::mouse::{
     AccumulatedMouseMotion, AccumulatedMouseScroll,
 };
-use bevy::mesh::{
-    Indices, MeshVertexBufferLayoutRef, PrimitiveTopology,
-};
-use bevy::pbr::{
-    Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin,
-};
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use bevy::render::render_resource::{
-    AsBindGroup, Buffer, RenderPipelineDescriptor,
-    SpecializedMeshPipelineError,
-};
+use bevy::render::render_resource::Buffer;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
-use bevy::shader::ShaderRef;
 use bevy::window::PrimaryWindow;
 use nedo_bevy::gpu::garment::{
     GarmentInputs, GpuGarment, Interaction, Step,
 };
+use nedo_bevy::render::{StorageMeshMaterial, StorageMeshPlugin};
 use nedo_bevy::scene::ClothScene;
 use nedo_bevy::weights::Weights;
 
-const SHADER: &str = "shaders/storage_mesh.wesl";
 const GRAB_STIFFNESS: f32 = 20.0;
 const MAX_STEPS_PER_FRAME: usize = 10;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const STEPS_PER_SECOND: f64 = 300.0;
-
-/// A mesh drawn from vertex positions in a storage buffer.
-#[derive(Asset, TypePath, AsBindGroup, Clone)]
-struct StorageMeshMaterial {
-    #[storage(0, read_only, buffer)]
-    positions: Buffer,
-    #[uniform(1)]
-    color: LinearRgba,
-    /// Index of the first position in x.
-    #[uniform(2)]
-    offset: UVec4,
-}
-
-impl Material for StorageMeshMaterial {
-    fn vertex_shader() -> ShaderRef {
-        SHADER.into()
-    }
-
-    fn fragment_shader() -> ShaderRef {
-        SHADER.into()
-    }
-
-    fn specialize(
-        _pipeline: &MaterialPipeline,
-        descriptor: &mut RenderPipelineDescriptor,
-        _layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialPipelineKey<Self>,
-    ) -> Result<(), SpecializedMeshPipelineError> {
-        descriptor.primitive.cull_mode = None;
-        Ok(())
-    }
-}
 
 /// The scenes on the CPU, kept for resets.
 #[derive(Resource)]
@@ -160,7 +119,7 @@ fn main() {
             _ => panic!("unknown argument {arg}"),
         }
     }
-    let mut list = vec![ClothScene::sphere(1, 5)];
+    let mut list = vec![ClothScene::sphere(1, 8)];
     match ClothScene::two_layers(&scene_path) {
         Ok(scene) => list.push(scene),
         Err(error) => println!("Two layers unavailable: {error}"),
@@ -227,7 +186,7 @@ fn main() {
                     }),
                     ..default()
                 }),
-            MaterialPlugin::<StorageMeshMaterial>::default(),
+            StorageMeshPlugin,
         ))
         .insert_resource(ClearColor(Color::srgb(0.11, 0.12, 0.14)))
         .insert_resource(Scenes {
@@ -300,6 +259,7 @@ fn init_sim(
             body_frames: &scene.body_frames,
             body_triangles: &scene.body_triangles,
             config: scene.config,
+            external_body: false,
         },
     );
     let positions = Buffer::from(garment.state.clone());

@@ -85,6 +85,7 @@ fn main() {
             body_frames: &scene.body_frames,
             body_triangles: &scene.body_triangles,
             config: scene.config,
+            external_body: false,
         },
     );
     println!(

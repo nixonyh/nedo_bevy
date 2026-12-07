@@ -23,7 +23,7 @@ pub const CAP_EE: u32 = 192;
 
 const CELLS: usize = 262_144;
 const BLOCKS: usize = 256;
-const STATE_REGIONS: usize = 12;
+const STATE_REGIONS: usize = 13;
 const FLAGS: usize = 16;
 
 /// Search slots of the indirect argument buffer.
@@ -259,6 +259,9 @@ pub struct GarmentInputs<'a> {
     pub body_frames: &'a [Vec<[f32; 3]>],
     pub body_triangles: &'a [[u32; 3]],
     pub config: GarmentConfig,
+    /// The body positions come from [`GpuGarment::set_body`] instead
+    /// of `body_frames`, which then only gives the rest pose.
+    pub external_body: bool,
 }
 
 /// Buffers and pipelines of the garment step.
@@ -283,6 +286,7 @@ pub struct GpuGarment {
     edges: usize,
     elements: usize,
     body_vertices: usize,
+    external_body: bool,
     /// Node count of every BVH level.
     levels: Vec<u32>,
 }
@@ -765,6 +769,7 @@ impl GpuGarment {
             edges: edges_n,
             elements: faces_n.max(hinges_n),
             body_vertices,
+            external_body: inputs.external_body,
             levels: bvh
                 .levels
                 .iter()
@@ -792,6 +797,44 @@ impl GpuGarment {
         self.dispatch(pass, "pick_reset", 1, 1);
         self.per_vertex(pass, "pick", 256);
         self.dispatch(pass, "pick_finish", 1, 1);
+    }
+
+    /// Writes the body positions at the start and end of the next
+    /// step, for a garment made with `external_body`.
+    pub fn set_body(
+        &self,
+        queue: &wgpu::Queue,
+        current: &[[f32; 3]],
+        next: &[[f32; 3]],
+    ) {
+        let rows = current
+            .iter()
+            .chain(next)
+            .map(|p| [p[0], p[1], p[2], 0.0])
+            .collect::<Vec<_>>();
+        queue.write_buffer(
+            &self.body,
+            0,
+            bytemuck::cast_slice::<[f32; 4], u8>(&rows),
+        );
+    }
+
+    /// Writes the targets of the pinned vertices for the next step.
+    pub fn set_pin_targets(
+        &self,
+        queue: &wgpu::Queue,
+        targets: &[[f32; 3]],
+    ) {
+        assert_eq!(targets.len(), self.vertices);
+        let rows = targets
+            .iter()
+            .map(|p| [p[0], p[1], p[2], 0.0])
+            .collect::<Vec<_>>();
+        queue.write_buffer(
+            &self.state,
+            self.region(12),
+            bytemuck::cast_slice::<[f32; 4], u8>(&rows),
+        );
     }
 
     /// Writes the body frames of the next step.
@@ -913,12 +956,14 @@ impl GpuGarment {
     /// Records the body update and the contact planes at the
     /// positions.
     pub fn record_body(&self, pass: &mut wgpu::ComputePass<'_>) {
-        self.dispatch(
-            pass,
-            "body_interp",
-            groups(self.body_vertices, 256),
-            1,
-        );
+        if !self.external_body {
+            self.dispatch(
+                pass,
+                "body_interp",
+                groups(self.body_vertices, 256),
+                1,
+            );
+        }
         for (level, &count) in self.levels.iter().enumerate().rev() {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(

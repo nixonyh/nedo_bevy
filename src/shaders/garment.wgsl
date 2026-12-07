@@ -126,6 +126,8 @@ const DISP: u32 = 8u;
 const RESULT: u32 = 9u;
 const VERTEX: u32 = 10u;
 const ORIGIN: u32 = 11u;
+// Pin targets of this step, written by the CPU.
+const PIN_TARGET: u32 = 12u;
 
 // Flags after the fractions in `atomics`.
 const REFRESH: u32 = 0u;
@@ -577,6 +579,10 @@ fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------
 // Prediction and acceptance.
 
+fn pinned(v: u32) -> bool {
+    return state[at(VERTEX, v)].y != 0.0;
+}
+
 @compute @workgroup_size(256)
 fn predict(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = gid.x;
@@ -584,7 +590,10 @@ fn predict(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let x = state[at(X, v)].xyz;
-    let inertial = x + params.dt * state[at(V, v)].xyz;
+    var inertial = x + params.dt * state[at(V, v)].xyz;
+    if pinned(v) {
+        inertial = state[at(PIN_TARGET, v)].xyz;
+    }
     state[at(INERTIAL, v)] = vec4<f32>(inertial, 0.0);
     dat_init(v, x, inertial);
 }
@@ -596,7 +605,11 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let current = pos(v);
-    dat_init(v, current, current + proposal[params.n + v].xyz);
+    var proposed = current + proposal[params.n + v].xyz;
+    if pinned(v) {
+        proposed = state[at(PIN_TARGET, v)].xyz;
+    }
+    dat_init(v, current, proposed);
 }
 
 @compute @workgroup_size(256)

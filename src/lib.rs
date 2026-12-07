@@ -6,5 +6,6 @@ pub mod cpu;
 pub mod gpu;
 pub mod graph;
 pub mod output;
+pub mod render;
 pub mod scene;
 pub mod weights;
