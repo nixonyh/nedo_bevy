@@ -344,7 +344,6 @@ fn init_sim(
     sim.garment = Some(garment);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
     device: Option<Res<RenderDevice>>,
@@ -429,6 +428,7 @@ fn orbit_camera(
 }
 
 /// Records and submits this frame's steps, one command buffer each.
+#[allow(clippy::too_many_arguments)]
 fn step_sim(
     queue: Option<Res<RenderQueue>>,
     render_device: Option<Res<RenderDevice>>,
