@@ -1,0 +1,52 @@
+# nedo-bevy
+
+A port of NeDO (Neural Deformable Optimizer) to Rust on Bevy and wgpu. The
+aim is to run the whole solver step on the GPU, including the learned
+optimizer, energy gradients and collision handling.
+
+- Paper and project page: https://zhoujingyu.com/nedo/
+- Upstream (PyTorch, CUDA): https://github.com/zhojyu/nedo
+- Apple Silicon port (MLX, Metal): https://github.com/eDeveloperOZ/NeDO-Metal
+
+## Status
+
+1. CPU reference forward pass of the released network, checked against
+   upstream PyTorch. Done.
+2. The network as WGSL compute passes.
+3. Energy gradients and the solver loop on the GPU, without contact.
+4. The *Two layers* garment scene with body and cloth contact.
+
+## Tests
+
+```sh
+cargo test --release
+```
+
+`tests/fixtures/network_reference.safetensors` holds inputs and per-layer
+outputs of the unmodified upstream network on the CPU, in float32 and in
+float64. To regenerate it, clone upstream into `research/` and use a separate
+virtual environment:
+
+```sh
+git clone https://github.com/zhojyu/nedo research/upstream-nedo
+uv venv --python 3.12 research/venv
+uv pip install --python research/venv/bin/python torch numpy safetensors
+research/venv/bin/python -I tools/reference/make_reference.py \
+  research/upstream-nedo checkpoints/nedo.safetensors \
+  tests/fixtures/network_reference.safetensors
+```
+
+The outputs (update, masked gradient, log scale) must match upstream within
+1e-6 absolute and 1e-4 relative. The intermediate layers are compared with
+the float64 run instead: each must be at least as close to it as upstream's
+own float32 run.
+
+## License
+
+The code is licensed under either of [Apache License, Version
+2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option. Parts
+adapted from Apache-2.0 projects keep their attribution in [NOTICE](NOTICE).
+
+The checkpoint was trained on data derived from SMPL and AMASS, whose
+licenses allow non-commercial use only. Check those terms before using the
+weights or anything they produce commercially.

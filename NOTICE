@@ -1,0 +1,20 @@
+nedo-bevy
+Copyright 2026 the nedo-bevy contributors.
+
+This project ports the learned optimizer and solver from Neural Deformable
+Optimizer (NeDO) by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and
+Anka He Chen. Upstream code and pretrained parameters:
+https://github.com/zhojyu/nedo (Apache License 2.0). The network follows
+nedo/nn/network.py and nedo/nn/fused.py at commit
+d8584335350e9171096d852378e55f47f60b82b8.
+
+checkpoints/nedo.safetensors is the 2026-12-05 NeDO checkpoint as float32
+safetensors, taken from NeDO-Metal by eDeveloperOZ
+(https://github.com/eDeveloperOZ/NeDO-Metal, Apache License 2.0, commit
+6322482fb651c9f0c5016c982587b8d3acc442a2). The parity method in
+tools/reference and tests/network_parity.rs adapts NeDO-Metal's
+tools/check_parity.py.
+
+The Divide and Truncate (DAT) collision projection derives from Newton,
+Copyright (c) 2025-2026 The Newton Developers, Apache License 2.0
+(https://github.com/newton-physics/newton), by way of NeDO and NeDO-Metal.
