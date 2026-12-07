@@ -30,7 +30,9 @@ struct Params {
     dat_gamma: f32,
     dat_radius: f32,
     cull_radius: f32,
-    pad1: f32,
+    // 1 to take the inside/outside sign from the closest face normal, for
+    // an open body; 0 for Warp's parity ray.
+    sign_by_normal: f32,
     pad2: f32,
     pad3: f32,
     // Offsets into `topo`.
@@ -551,13 +553,6 @@ fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
         state[at(PLANE_NORMAL, i)] = vec4<f32>(up, 0.0);
         return;
     }
-    // Warp's parity ray, then a second direction on an exact edge hit.
-    var parity = crossings(p, vec3<f32>(0x1.079a7cp0, 0x1.16230cp0, 0x1.08e1c4p0));
-    if parity < 0 {
-        atomicAdd(&atomics[flag(UNCERTAIN_SIGN)], 1u);
-        parity = crossings(p, vec3<f32>(0.5773, 0.6123, -0.5401));
-    }
-    let sign = select(1.0, -1.0, parity == 1);
     let f = body_face(u32(face));
     let pa = body_point(f.x, 1u);
     let pb = body_point(f.y, 1u);
@@ -565,6 +560,18 @@ fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = 1.0 - uv.x - uv.y;
     let closest = uv.x * pa + uv.y * pb + w * pc;
     let relative = p - closest;
+    var sign = 1.0;
+    if params.sign_by_normal != 0.0 {
+        sign = select(-1.0, 1.0, dot(relative, cross(pb - pa, pc - pa)) >= 0.0);
+    } else {
+        // Warp's parity ray, then a second direction on an exact edge hit.
+        var parity = crossings(p, vec3<f32>(0x1.079a7cp0, 0x1.16230cp0, 0x1.08e1c4p0));
+        if parity < 0 {
+            atomicAdd(&atomics[flag(UNCERTAIN_SIGN)], 1u);
+            parity = crossings(p, vec3<f32>(0.5773, 0.6123, -0.5401));
+        }
+        sign = select(1.0, -1.0, parity == 1);
+    }
     let distance = length(relative);
     var normal = normalize(cross(pb - pa, pc - pa));
     if distance > 1.0e-7 {

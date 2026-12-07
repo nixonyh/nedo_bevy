@@ -86,6 +86,19 @@ impl Cloth {
         physics: Physics,
     ) -> Self {
         assert_eq!(rest.len(), pinned.len());
+        // Degenerate rest triangles carry no stretching and are
+        // dropped.
+        let faces = faces
+            .into_iter()
+            .filter(|&[i, j, k]| {
+                let a = rest[i as usize];
+                let normal = cross(
+                    sub(rest[j as usize], a),
+                    sub(rest[k as usize], a),
+                );
+                0.5 * norm(normal) > 1e-12
+            })
+            .collect::<Vec<_>>();
         let mut dm_inverse = Vec::with_capacity(faces.len());
         let mut area = Vec::with_capacity(faces.len());
         let mut mass = vec![0.0; rest.len()];
@@ -95,7 +108,6 @@ impl Cloth {
             let second = sub(rest[k as usize], a);
             let normal = cross(first, second);
             let face_area = 0.5 * norm(normal);
-            assert!(face_area > 1e-12, "degenerate rest triangle");
             let basis0 = normalize(first);
             let basis1 = normalize(cross(normalize(normal), basis0));
             let dm = [
@@ -138,7 +150,7 @@ impl Cloth {
         let mut bending_weight = Vec::new();
         for key in order {
             let pair = &adjacent[&key];
-            assert!(pair.len() <= 2, "non-manifold edge {key:?}");
+            // Edges of three or more faces get no hinge.
             if pair.len() == 2 {
                 let opposite = |face: usize| {
                     faces[face]

@@ -60,6 +60,10 @@ pub struct GarmentConfig {
     pub query_radius: f32,
     pub edge_epsilon: f32,
     pub dat_gamma: f32,
+    /// Take the inside/outside sign of a body contact from the
+    /// closest face normal instead of a parity ray, for a body that
+    /// is not closed.
+    pub body_sign_by_normal: bool,
 }
 
 impl GarmentConfig {
@@ -77,6 +81,7 @@ impl GarmentConfig {
             query_radius: 0.01,
             edge_epsilon: 1e-5,
             dat_gamma: 0.85,
+            body_sign_by_normal: false,
         }
     }
 
@@ -95,6 +100,7 @@ impl GarmentConfig {
             query_radius: 0.02,
             edge_epsilon: 1e-5,
             dat_gamma: 0.85,
+            body_sign_by_normal: false,
         }
     }
 
@@ -113,6 +119,7 @@ impl GarmentConfig {
             query_radius: 0.008,
             edge_epsilon: 1e-5,
             dat_gamma: 0.85,
+            body_sign_by_normal: false,
         }
     }
 }
@@ -145,7 +152,8 @@ struct Params {
     dat_gamma: f32,
     dat_radius: f32,
     cull_radius: f32,
-    pad1: [f32; 3],
+    sign_by_normal: f32,
+    pad1: [f32; 2],
     topo_edges: u32,
     topo_elements: u32,
     topo_faces: u32,
@@ -462,7 +470,10 @@ impl GpuGarment {
             dat_radius: config.dat_gamma * config.query_radius * 0.5,
             cull_radius: 0.05f32
                 .max(config.body_radius + config.query_radius),
-            pad1: [0.0; 3],
+            sign_by_normal: f32::from(u8::from(
+                config.body_sign_by_normal,
+            )),
+            pad1: [0.0; 2],
             topo_edges: 0,
             topo_elements,
             topo_faces,
