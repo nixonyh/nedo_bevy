@@ -106,6 +106,7 @@ pub fn two_layers_matches_cpu(gpu: &Gpu) {
             body_frames: &scene.body_frames,
             body_triangles: &scene.body_triangles,
             config,
+            external_body: false,
         },
     );
     let dt = cloth.physics.dt;
