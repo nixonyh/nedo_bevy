@@ -23,9 +23,12 @@ def main():
     parser.add_argument("scene", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
+    check = args.scene.name in ("two-layers", "two_layers")
     for name, expected in DIGESTS.items():
         digest = hashlib.sha256((args.scene / name).read_bytes()).hexdigest()
-        if digest != expected:
+        if not check:
+            print(f"{name} SHA-256 {digest}")
+        elif digest != expected:
             raise SystemExit(f"{name} has SHA-256 {digest}, expected {expected}")
     out = {}
     with np.load(args.scene / "garment.npz") as garment:

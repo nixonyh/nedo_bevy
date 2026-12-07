@@ -34,6 +34,21 @@ the GPU):
    (median of 1,800 steps), so it runs in real time with room to spare. At 15
    iterations a step takes 6.5 ms.
 2. *Two layers*, about 0.3x real time at 13 ms per step.
+3. *Jump, low resolution*: the authors' Jump sequence (upstream `jump.yaml`,
+   9.6 s, 5 iterations) with the dress decimated from 8,410 to 2,647 vertices
+   by `tools/data/decimate_scene.py` (quadric decimation with borders kept;
+   new vertices take the rest position and velocity of their closest point on
+   the original, at most 0.93 mm away). It averages 3.52 ms per step over the
+   whole sequence (median 3.44 ms), so it runs at about real time, a little
+   below during the jumps. The audit finds no garment intersections in 288
+   saved frames and garment-body pairs in 72. Halving the mesh again to 2,500
+   triangles was slower (3.9 ms, more DAT refreshes) and crossed the body in
+   177 frames.
+4. *Jump* at full resolution: 5.7 ms per step, about 0.6x real time; no
+   garment intersections, garment-body pairs in 41 of 288 frames.
+
+The other recorded sequences need stitches, attachments, more iterations or a
+two-ring contact filter, which are not ported yet.
 
 The solver runs on Bevy's own wgpu device, one command buffer per step, and
 the meshes read their positions straight from the solver's storage buffers in
@@ -43,7 +58,7 @@ then minimizes.
 
 | Input | Action |
 | :--- | :--- |
-| 1 / 2 | Cloth on a sphere / Two layers |
+| 1 2 3 4 | Sphere / Two layers / Jump low resolution / Jump |
 | Left drag | Orbit |
 | Shift + left drag | Pull the cloth |
 | Scroll | Zoom |
@@ -54,6 +69,7 @@ then minimizes.
 | F | Follow the body on or off |
 
 ![Cloth on a sphere](docs/images/app_sphere.png)
+![Jump, low resolution](docs/images/app_jump.png)
 ![Two layers](docs/images/app.png)
 
 `two_layers --sphere --iterations 5 --frames 1800` runs the sphere scene
@@ -135,7 +151,13 @@ and run:
 ```sh
 research/venv/bin/python -I tools/data/convert_scene.py \
   research/data/nedo_examples/two_layers research/data/two_layers.safetensors
+research/venv/bin/python -I tools/data/convert_scene.py \
+  research/data/nedo_examples/jump research/data/jump.safetensors
+research/venv/bin/python -I tools/data/decimate_scene.py \
+  research/data/jump.safetensors research/data/jump_low.safetensors 5000
 ```
+
+The decimation tool needs `pyfqmr` in the research environment.
 
 ### Two layers
 

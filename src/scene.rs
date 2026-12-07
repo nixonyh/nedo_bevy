@@ -121,8 +121,44 @@ pub struct ClothScene {
 }
 
 impl ClothScene {
+    /// The authors' Jump scene with its released settings.
+    pub fn jump(path: &Path) -> Result<Self, String> {
+        Self::recorded(
+            "Jump",
+            path,
+            crate::cloth::Material {
+                density: 0.2,
+                tri_ke: 12.0,
+                tri_ka: 20.0,
+                edge_ke: 0.0003,
+            },
+            crate::gpu::garment::GarmentConfig::jump(),
+        )
+    }
+
     /// The authors' Two layers scene with its released settings.
     pub fn two_layers(path: &Path) -> Result<Self, String> {
+        Self::recorded(
+            "Two layers",
+            path,
+            crate::cloth::Material {
+                density: 0.25,
+                tri_ke: 15.0,
+                tri_ka: 25.0,
+                edge_ke: 0.0005,
+            },
+            crate::gpu::garment::GarmentConfig::two_layers(),
+        )
+    }
+
+    /// A recorded garment and body converted by
+    /// `tools/data/convert_scene.py`.
+    fn recorded(
+        name: &'static str,
+        path: &Path,
+        material: crate::cloth::Material,
+        config: crate::gpu::garment::GarmentConfig,
+    ) -> Result<Self, String> {
         let scene = TwoLayers::load(path)?;
         let n = scene.rest.len();
         let cloth = crate::cloth::Cloth::new(
@@ -133,16 +169,11 @@ impl ClothScene {
                 .collect::<Vec<_>>(),
             scene.triangles.clone(),
             vec![false; n],
-            crate::cloth::Material {
-                density: 0.25,
-                tri_ke: 15.0,
-                tri_ka: 25.0,
-                edge_ke: 0.0005,
-            },
+            material,
             crate::cloth::Physics::default(),
         );
         Ok(Self {
-            name: "Two layers",
+            name,
             cloth,
             positions: scene.positions,
             velocities: scene.velocities,
@@ -150,7 +181,7 @@ impl ClothScene {
             body_frames: scene.body_frames,
             body_times: scene.body_times,
             body_triangles: scene.body_triangles,
-            config: crate::gpu::garment::GarmentConfig::two_layers(),
+            config,
         })
     }
 

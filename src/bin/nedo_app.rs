@@ -2,7 +2,10 @@
 //! device and the meshes read their positions straight from the
 //! solver's storage buffers.
 //!
-//! Usage: nedo_app [--scene PATH]
+//! Usage: nedo_app [--scene PATH] [--start N]
+//!
+//! `--start` picks the first scene: 1 sphere, 2 Two layers, 3 Jump at
+//! low resolution, 4 Jump.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -109,8 +112,11 @@ struct Sim {
     owed: f64,
     /// Body time in seconds.
     body_time: f64,
-    /// Steps run in the last frame.
-    last_steps: usize,
+    /// Steps and seconds counted towards the next rate update.
+    window_steps: usize,
+    window_seconds: f64,
+    /// Simulated seconds per wall-clock second, averaged.
+    rate: f64,
     needs_search: bool,
     grabbing: bool,
     /// Last submission of the previous frame's steps.
@@ -137,9 +143,16 @@ fn main() {
         env!("CARGO_MANIFEST_DIR"),
         "/research/data/two_layers.safetensors"
     ));
+    let mut start = 1usize;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--start" => {
+                start = args
+                    .next()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .expect("scene number")
+            }
             "--scene" => {
                 scene_path =
                     PathBuf::from(args.next().expect("scene path"))
@@ -151,6 +164,21 @@ fn main() {
     match ClothScene::two_layers(&scene_path) {
         Ok(scene) => list.push(scene),
         Err(error) => println!("Two layers unavailable: {error}"),
+    }
+    for (file, name) in
+        [("jump_low", "Jump, low resolution"), ("jump", "Jump")]
+    {
+        let path = PathBuf::from(format!(
+            "{}/research/data/{file}.safetensors",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        match ClothScene::jump(&path) {
+            Ok(mut scene) => {
+                scene.name = name;
+                list.push(scene);
+            }
+            Err(error) => println!("{name} unavailable: {error}"),
+        }
     }
     let body_centers = list
         .iter()
@@ -166,8 +194,19 @@ fn main() {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
+    let current = start.clamp(1, list.len()) - 1;
+    let focus = if current > 0 {
+        body_centers[current][0]
+    } else {
+        Vec3::new(0.0, 0.2, 0.0)
+    };
     println!(
-        "Controls:\n  1 / 2          cloth on a sphere / Two layers\n  left drag      orbit\n  shift + drag   pull the cloth\n  scroll         zoom\n  space          pause\n  b              freeze the body\n  up / down      speed x2 / x0.5\n  r              reset\n  f              follow the body on or off"
+        "Controls:\n  1 2 3 4        sphere / Two layers / Jump low \
+         resolution / Jump\n  left drag      orbit\n  shift + drag   \
+         pull the cloth\n  scroll         zoom\n  space          \
+         pause\n  b              freeze the body\n  up / down      \
+         speed x2 / x0.5\n  r              reset\n  f              \
+         follow the body on or off"
     );
     App::new()
         .add_plugins((
@@ -193,7 +232,7 @@ fn main() {
         .insert_resource(ClearColor(Color::srgb(0.11, 0.12, 0.14)))
         .insert_resource(Scenes {
             list,
-            current: 0,
+            current,
             body_centers,
         })
         .insert_resource(Sim {
@@ -204,17 +243,19 @@ fn main() {
             speed: 1.0,
             owed: 0.0,
             body_time: 0.0,
-            last_steps: 0,
+            window_steps: 0,
+            window_seconds: 0.0,
+            rate: 0.0,
             needs_search: true,
             grabbing: false,
             in_flight: None,
         })
         .insert_resource(Orbit {
-            focus: Vec3::new(0.0, 0.2, 0.0),
-            follow: false,
+            focus,
+            follow: current > 0,
             yaw: 0.6,
             pitch: 0.45,
-            distance: 2.2,
+            distance: if current > 0 { 2.6 } else { 2.2 },
         })
         .add_systems(Startup, setup)
         .add_systems(
@@ -368,8 +409,14 @@ fn controls(
     if keys.just_pressed(KeyCode::Digit1) {
         next = Some(0);
     }
-    if keys.just_pressed(KeyCode::Digit2) && scenes.list.len() > 1 {
-        next = Some(1);
+    for (key, index) in [
+        (KeyCode::Digit2, 1),
+        (KeyCode::Digit3, 2),
+        (KeyCode::Digit4, 3),
+    ] {
+        if keys.just_pressed(key) && index < scenes.list.len() {
+            next = Some(index);
+        }
     }
     if keys.just_pressed(KeyCode::KeyR) {
         next = Some(scenes.current);
@@ -383,13 +430,13 @@ fn controls(
         }
         if index != scenes.current {
             scenes.current = index;
-            orbit.follow = index == 1;
-            orbit.focus = if index == 1 {
+            orbit.follow = index > 0;
+            orbit.focus = if index > 0 {
                 scenes.body_center(0.0)
             } else {
                 Vec3::new(0.0, 0.2, 0.0)
             };
-            orbit.distance = if index == 1 { 2.6 } else { 2.2 };
+            orbit.distance = if index > 0 { 2.6 } else { 2.2 };
         }
     }
 }
@@ -497,7 +544,6 @@ fn step_sim(
         );
         sim.in_flight = Some(queue.submit([encoder.finish()]));
     }
-    sim.last_steps = 0;
     if sim.paused {
         sim.owed = 0.0;
         return;
@@ -530,26 +576,33 @@ fn step_sim(
         sim.needs_search = false;
         sim.steps += 1;
     }
-    sim.last_steps = steps;
+    sim.window_steps += steps;
 }
 
 fn title(
     time: Res<Time>,
     scenes: Res<Scenes>,
-    sim: Res<Sim>,
+    mut sim: ResMut<Sim>,
     mut window: Query<&mut Window, With<PrimaryWindow>>,
 ) {
+    sim.window_seconds += time.delta_secs_f64();
+    if sim.window_seconds >= 0.5 {
+        sim.rate = sim.window_steps as f64
+            / STEPS_PER_SECOND
+            / sim.window_seconds;
+        sim.window_steps = 0;
+        sim.window_seconds = 0.0;
+    }
     let Ok(mut window) = window.single_mut() else {
         return;
     };
-    let fps = 1.0 / time.delta_secs_f64().max(1e-6);
-    let rate = fps * sim.last_steps as f64 / STEPS_PER_SECOND;
     window.title = format!(
-        "NeDO {} | {} vertices | step {} | {fps:.0} fps | \
-         {rate:.2}x real time (target {}x){}{}",
+        "NeDO {} | {} vertices | step {} | {:.2}x real time (target \
+         {}x){}{}",
         scenes.scene().name,
         scenes.scene().vertices(),
         sim.steps,
+        sim.rate,
         sim.speed,
         if sim.paused { " | paused" } else { "" },
         if sim.body_frozen {

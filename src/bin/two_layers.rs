@@ -28,6 +28,7 @@ fn main() {
         PathBuf::from("research/out/two_layers/rollout.safetensors");
     let mut profile = false;
     let mut drape = false;
+    let mut jump = false;
     let mut iterations = 15;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -46,6 +47,7 @@ fn main() {
             }
             "--profile" => profile = true,
             "--sphere" => drape = true,
+            "--jump" => jump = true,
             "--iterations" => {
                 iterations = args
                     .next()
@@ -63,6 +65,8 @@ fn main() {
 
     let scene = if drape {
         ClothScene::sphere(1, iterations)
+    } else if jump {
+        ClothScene::jump(&scene_path).expect("scene loads")
     } else {
         ClothScene::two_layers(&scene_path).expect("scene loads")
     };
