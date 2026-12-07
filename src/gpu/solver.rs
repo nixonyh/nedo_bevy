@@ -254,8 +254,12 @@ impl GpuSolver {
         let module = device.create_shader_module(
             wgpu::ShaderModuleDescriptor {
                 label: Some("solver"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(
-                    include_str!("../shaders/solver.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(
+                    format!(
+                        "{}\n{}",
+                        include_str!("../shaders/solver.wgsl"),
+                        include_str!("../shaders/elastic.wgsl")
+                    ),
                 )),
             },
         );
@@ -365,7 +369,7 @@ impl GpuSolver {
 
 /// Slot offsets per vertex followed by the slots: `3f + corner` for
 /// faces and `3F + 4h + corner` for hinges.
-fn incidence(cloth: &Cloth) -> Vec<u32> {
+pub fn incidence(cloth: &Cloth) -> Vec<u32> {
     let n = cloth.vertices();
     let mut rows = vec![Vec::<u32>::new(); n];
     for (f, face) in cloth.faces.iter().enumerate() {

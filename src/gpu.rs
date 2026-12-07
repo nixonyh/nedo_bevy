@@ -1,5 +1,6 @@
 //! GPU context and helpers shared by the compute modules.
 
+pub mod garment;
 pub mod network;
 pub mod solver;
 

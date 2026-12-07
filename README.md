@@ -15,7 +15,7 @@ optimizer, energy gradients and collision handling.
 2. The network as WGSL compute passes, checked against the CPU reference.
    Done.
 3. Energy gradients and the solver loop on the GPU, without contact. Done.
-4. The *Two layers* garment scene with body and cloth contact.
+4. The *Two layers* garment scene with body and cloth contact. Done.
 
 ## Tests
 
@@ -94,6 +94,75 @@ and run:
 research/venv/bin/python -I tools/data/convert_scene.py \
   research/data/nedo_examples/two_layers research/data/two_layers.safetensors
 ```
+
+### Two layers
+
+The authors' stair-climbing sequence: 23,059 garment vertices, 45,411
+triangles, a recorded body of 6,890 vertices and 13,776 triangles, 4,040
+steps of 1/300 s with five learned updates each, the released
+`two-layers.yaml` settings and an 8 mm contact search radius. Every step is
+one command buffer and never reads back to the CPU:
+
+- the body is interpolated from the recorded frames on the GPU, its BVH is
+  refitted one level per dispatch, and each cloth vertex gets a signed
+  closest-point contact plane (Warp's parity ray, a second ray on an exact
+  edge hit);
+- Divide and Truncate clips every proposed move with `atomicMin` on the u32
+  bits of each vertex's fraction;
+- when DAT asks for it, a one-thread pass writes the indirect dispatch sizes
+  of the pair search: a 64^3 hash grid built by counting sort, then vertex,
+  face and edge rows. The vertex and face rows are transposes of each other,
+  so each vertex sums its own contact forces without float atomics.
+
+| Mean time per step, full sequence | Time |
+| :--- | ---: |
+| nedo_bevy, Apple M5 Max, GPU time | 13.3 ms |
+| NeDO-Metal, Apple M1 | 88.8 ms |
+| Paper, RTX 4090 | 3.08 ms |
+| Real time | 3.33 ms |
+
+The median step takes 10.9 ms and the 90th percentile 20.0 ms; steps that
+search for pairs more often are slower. The full run took 56.1 s of wall time
+including the readback of every tenth step for saving.
+
+| Phase, mean of 300 profiled steps | ms per step |
+| :--- | ---: |
+| Body refit and closest points | 0.36 |
+| Prediction and its DAT projection | 0.22 |
+| Gradient with contact, five times | 2.18 |
+| Network, five times | 4.65 |
+| DAT projection, five times | 0.79 |
+| Pair search, about 1.7 times | 5.28 |
+
+The intersection audit (`tools/analysis/audit_two_layers.py`, libigl with
+CGAL as in NeDO-Metal) counts triangle pairs that intersect in each of the 405
+saved frames:
+
+| Saved frames with intersections | nedo_bevy | NeDO-Metal |
+| :--- | ---: | ---: |
+| Garment, same layer | 0 | 0 |
+| Garment, between layers | 0 | 0 |
+| Garment and body | 20 (at most 51 pairs) | 39 |
+
+The pair search never overflowed its rows (longest 52 of 96 faces per
+vertex, 28 of 64 vertices per face, 115 of 192 edges per edge) and no parity
+ray hit an edge exactly. On the initial state the GPU search matches a CPU
+search in all but 3 of 147,491 vertex-triangle entries (pairs at the 8 mm
+threshold) and all 809,562 edge-edge entries, the contact planes match a
+brute-force CPU query within 4.4e-7 m with every inside/outside sign
+correct, and the gradient with contact matches the f64 CPU energy within
+2e-6 of its largest component, except where a body friction slip is so small
+that f32 rounding of the positions turns its direction.
+
+```sh
+cargo run --release --bin two_layers -- --frames 4040 \
+  --output research/out/two_layers/rollout.safetensors
+research/venv/bin/python -I tools/analysis/audit_two_layers.py \
+  research/data/two_layers.safetensors research/out/two_layers/rollout.safetensors \
+  research/out/two_layers/audit.json
+```
+
+`--profile` times each phase in its own pass.
 
 ## License
 

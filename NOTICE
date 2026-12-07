@@ -15,9 +15,23 @@ safetensors, taken from NeDO-Metal by eDeveloperOZ
 tools/reference and tests/network_parity.rs adapts NeDO-Metal's
 tools/check_parity.py.
 
-The Divide and Truncate (DAT) collision projection derives from Newton,
-Copyright (c) 2025-2026 The Newton Developers, Apache License 2.0
-(https://github.com/newton-physics/newton), by way of NeDO and NeDO-Metal.
+The Divide and Truncate (DAT) collision projection in src/shaders/garment.wgsl
+ports upstream nedo/collision/dat.py and separators.py, which derive from
+Newton, Copyright (c) 2025-2026 The Newton Developers, Apache License 2.0
+(https://github.com/newton-physics/newton). The triangle closest point of the
+body and cloth queries ports upstream nedo/collision/body.py, also adapted from
+Newton.
+
+The body closest-point coordinates and the watertight parity ray test in
+src/shaders/garment.wgsl follow NeDO-Metal's body_query.metal, which adapts
+NVIDIA Warp 1.18.0 native/intersect.h and mesh.h. Copyright (c) 2022 NVIDIA
+CORPORATION & AFFILIATES. All rights reserved. Apache License 2.0.
+https://github.com/NVIDIA/warp/tree/v1.18.0/warp/native
+
+tools/analysis/audit_two_layers.py adapts NeDO-Metal's
+benchmarks/audit_two_layers.py. It calls libigl's CGAL bindings, which are
+GPL-licensed; the audit is a separate research tool and is not part of the
+crate.
 
 The WGSL error function in src/shaders/network.wgsl ports erff from FreeBSD
 msun s_erff.c (by way of the Rust libm crate):
