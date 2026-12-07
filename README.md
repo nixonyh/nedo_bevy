@@ -12,7 +12,8 @@ optimizer, energy gradients and collision handling.
 
 1. CPU reference forward pass of the released network, checked against
    upstream PyTorch. Done.
-2. The network as WGSL compute passes.
+2. The network as WGSL compute passes, checked against the CPU reference.
+   Done.
 3. Energy gradients and the solver loop on the GPU, without contact.
 4. The *Two layers* garment scene with body and cloth contact.
 
@@ -40,6 +41,30 @@ The outputs (update, masked gradient, log scale) must match upstream within
 1e-6 absolute and 1e-4 relative. The intermediate layers are compared with
 the float64 run instead: each must be at least as close to it as upstream's
 own float32 run.
+
+## Measurements
+
+All on an Apple M5 Max (Metal through wgpu 30), GPU time from timestamp
+queries, median of 30 frames after 3 warm-up frames.
+
+| Five network calls, *Two layers* graph (23,059 vertices) | Time |
+| :--- | ---: |
+| nedo_bevy, WGSL, f32 | 9.66 ms |
+| NeDO-Metal, MLX and Metal, f16, Apple M1 | 30.45 ms |
+
+```sh
+cargo run --release --bin bench_network -- --frames 30
+```
+
+The benchmark reads `research/data/two_layers.safetensors`. To make it,
+download the authors' examples (see NeDO-Metal's `fetch.py` for the URL),
+extract `nedo-examples/two-layers/` into `research/data/nedo_examples/two_layers`
+and run:
+
+```sh
+research/venv/bin/python -I tools/data/convert_scene.py \
+  research/data/nedo_examples/two_layers research/data/two_layers.safetensors
+```
 
 ## License
 

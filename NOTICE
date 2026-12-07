@@ -18,3 +18,11 @@ tools/check_parity.py.
 The Divide and Truncate (DAT) collision projection derives from Newton,
 Copyright (c) 2025-2026 The Newton Developers, Apache License 2.0
 (https://github.com/newton-physics/newton), by way of NeDO and NeDO-Metal.
+
+The WGSL error function in src/shaders/network.wgsl ports erff from FreeBSD
+msun s_erff.c (by way of the Rust libm crate):
+
+  Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+  Developed at SunPro, a Sun Microsystems, Inc. business.
+  Permission to use, copy, modify, and distribute this software is freely
+  granted, provided that this notice is preserved.
