@@ -1,4 +1,4 @@
-# nedo-bevy
+# nedo_bevy
 
 A port of NeDO (Neural Deformable Optimizer) to Rust on Bevy and wgpu. The
 aim is to run the whole solver step on the GPU, including the learned
@@ -28,11 +28,11 @@ float64. To regenerate it, clone upstream into `research/` and use a separate
 virtual environment:
 
 ```sh
-git clone https://github.com/zhojyu/nedo research/upstream-nedo
+git clone https://github.com/zhojyu/nedo research/upstream_nedo
 uv venv --python 3.12 research/venv
 uv pip install --python research/venv/bin/python torch numpy safetensors
 research/venv/bin/python -I tools/reference/make_reference.py \
-  research/upstream-nedo checkpoints/nedo.safetensors \
+  research/upstream_nedo checkpoints/nedo.safetensors \
   tests/fixtures/network_reference.safetensors
 ```
 

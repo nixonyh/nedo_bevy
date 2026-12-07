@@ -1,5 +1,5 @@
-nedo-bevy
-Copyright 2026 the nedo-bevy contributors.
+nedo_bevy
+Copyright 2026 the nedo_bevy contributors.
 
 This project ports the learned optimizer and solver from Neural Deformable
 Optimizer (NeDO) by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and
