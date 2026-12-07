@@ -64,6 +64,15 @@ struct Level {
     end: u32,
 }
 
+// Mouse ray for picking and dragging a vertex.
+struct Interact {
+    origin: vec4<f32>,
+    // Unit direction in xyz, spring stiffness in w.
+    direction: vec4<f32>,
+    // x: pick this frame, y: dragging.
+    flags: vec4<u32>,
+}
+
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<uniform> step: Step;
 @group(0) @binding(2) var<storage, read> faces: array<Face>;
@@ -91,6 +100,7 @@ struct Level {
 @group(0) @binding(15) var<storage, read_write> ints: array<u32>;
 // Row counts and targets: vertex faces, face vertices, edge edges.
 @group(0) @binding(16) var<storage, read_write> pairs: array<u32>;
+@group(0) @binding(17) var<uniform> interact: Interact;
 @group(1) @binding(0) var<uniform> level: Level;
 // Bound only for `arm`, apart from the indirect dispatches that read it.
 @group(1) @binding(1) var<storage, read_write> indirect: array<u32>;
@@ -127,6 +137,9 @@ const EXTENT_EDGE: u32 = 5u;
 const DETECTIONS: u32 = 6u;
 const TRUNCATED: u32 = 7u;
 const UNCERTAIN_SIGN: u32 = 8u;
+const PICK: u32 = 9u;
+const GRAB_VERTEX: u32 = 10u;
+const GRAB_DEPTH: u32 = 11u;
 
 // Indirect argument slots, three u32 each.
 const ARG_N: u32 = 0u;
@@ -1523,5 +1536,48 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
             total += ee_gradient(ea, pairs[ee + params.edges + ea * CAP_EE + k], end);
         }
     }
+    // Spring to the mouse ray at the depth where the vertex was picked.
+    if interact.flags.y != 0u && atomicLoad(&atomics[flag(GRAB_VERTEX)]) == v {
+        let depth = bitcast<f32>(atomicLoad(&atomics[flag(GRAB_DEPTH)]));
+        let goal = interact.origin.xyz + interact.direction.xyz * depth;
+        total += interact.direction.w * (p - goal);
+    }
     gradient[v] = vec4<f32>(total, 0.0);
+}
+
+// ---------------------------------------------------------------------
+// Picking the vertex nearest the mouse ray.
+
+@compute @workgroup_size(1)
+fn pick_reset() {
+    atomicStore(&atomics[flag(PICK)], 0xffffffffu);
+}
+
+@compute @workgroup_size(256)
+fn pick(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let v = gid.x;
+    if v >= params.n || interact.flags.x == 0u {
+        return;
+    }
+    let offset = state[at(X, v)].xyz - interact.origin.xyz;
+    let depth = dot(offset, interact.direction.xyz);
+    if depth <= 0.0 {
+        return;
+    }
+    let miss = length(offset - depth * interact.direction.xyz);
+    // Distance in 0.1 mm above the 15-bit vertex index.
+    let key = (min(u32(miss * 1.0e4), 0x1ffffu) << 15u) | (v & 0x7fffu);
+    atomicMin(&atomics[flag(PICK)], key);
+}
+
+@compute @workgroup_size(1)
+fn pick_finish() {
+    let key = atomicLoad(&atomics[flag(PICK)]);
+    if interact.flags.x == 0u || key == 0xffffffffu || (key >> 15u) > 300u {
+        return;
+    }
+    let v = key & 0x7fffu;
+    let depth = dot(state[at(X, v)].xyz - interact.origin.xyz, interact.direction.xyz);
+    atomicStore(&atomics[flag(GRAB_VERTEX)], v);
+    atomicStore(&atomics[flag(GRAB_DEPTH)], bitcast<u32>(depth));
 }

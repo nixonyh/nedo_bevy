@@ -164,7 +164,7 @@ struct Level {
 }
 
 /// Entry points of garment.wgsl and elastic.wgsl.
-const STAGES: [&str; 27] = [
+const STAGES: [&str; 30] = [
     "body_interp",
     "body_query",
     "predict",
@@ -192,6 +192,9 @@ const STAGES: [&str; 27] = [
     "elements",
     "gather",
     "bvh_refit",
+    "pick_reset",
+    "pick",
+    "pick_finish",
 ];
 
 fn stage(name: &str) -> usize {
@@ -199,6 +202,17 @@ fn stage(name: &str) -> usize {
         .iter()
         .position(|&s| s == name)
         .unwrap_or_else(|| panic!("no stage {name}"))
+}
+
+/// Mouse ray for picking and dragging a vertex, see garment.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Interaction {
+    pub origin: [f32; 4],
+    /// Unit direction in xyz, spring stiffness in w.
+    pub direction: [f32; 4],
+    /// x: pick this frame, y: dragging.
+    pub flags: [u32; 4],
 }
 
 /// Inputs of a garment scene.
@@ -224,6 +238,7 @@ pub struct GpuGarment {
     pub atomics: wgpu::Buffer,
     pub pairs: wgpu::Buffer,
     step: wgpu::Buffer,
+    interaction: wgpu::Buffer,
     indirect: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     level_group: wgpu::BindGroup,
@@ -446,6 +461,12 @@ impl GpuGarment {
             wgpu::BufferUsages::UNIFORM
                 | wgpu::BufferUsages::COPY_DST,
         );
+        let interaction_buffer = zeros(
+            "garment interaction",
+            48,
+            wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST,
+        );
         let faces_buffer = init("garment faces", &face_data, storage);
         let hinges_buffer =
             init("garment hinges", &hinge_data, storage);
@@ -531,9 +552,9 @@ impl GpuGarment {
             false, true, true, false, true, false, false, false,
             false, false,
         ];
-        let entries = (0..17u32)
+        let entries = (0..18u32)
             .map(|b| {
-                if b < 2 {
+                if b < 2 || b == 17 {
                     entry(b, uniform)
                 } else {
                     entry(b, buffer(read_only[b as usize]))
@@ -577,6 +598,7 @@ impl GpuGarment {
             &atomics,
             &ints_buffer,
             &pairs,
+            &interaction_buffer,
         ];
         let bind_group =
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -698,6 +720,7 @@ impl GpuGarment {
             atomics,
             pairs,
             step: step_buffer,
+            interaction: interaction_buffer,
             indirect,
             bind_group,
             level_group,
@@ -713,6 +736,27 @@ impl GpuGarment {
                 .map(|&(start, end)| end - start)
                 .collect::<Vec<_>>(),
         }
+    }
+
+    /// Writes the mouse ray of the next frame.
+    pub fn set_interaction(
+        &self,
+        queue: &wgpu::Queue,
+        interaction: Interaction,
+    ) {
+        queue.write_buffer(
+            &self.interaction,
+            0,
+            bytemuck::bytes_of(&interaction),
+        );
+    }
+
+    /// Records picking the vertex nearest the mouse ray at the
+    /// positions.
+    pub fn record_pick(&self, pass: &mut wgpu::ComputePass<'_>) {
+        self.dispatch(pass, "pick_reset", 1, 1);
+        self.per_vertex(pass, "pick", 256);
+        self.dispatch(pass, "pick_finish", 1, 1);
     }
 
     /// Writes the body frames of the next step.

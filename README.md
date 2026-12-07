@@ -17,6 +17,32 @@ optimizer, energy gradients and collision handling.
 3. Energy gradients and the solver loop on the GPU, without contact. Done.
 4. The *Two layers* garment scene with body and cloth contact. Done.
 
+## Interactive app
+
+```sh
+cargo run --release --bin nedo_app
+```
+
+The Two layers scene in a window. The solver runs on Bevy's own wgpu
+device, one command buffer per step, and the garment and body meshes read
+their positions straight from the solver's storage buffers in the vertex
+shader. Shift-dragging the cloth picks the nearest vertex on the GPU and adds
+a spring towards the mouse ray to the energy, which the network then
+minimizes.
+
+| Input | Action |
+| :--- | :--- |
+| Left drag | Orbit |
+| Shift + left drag | Pull the cloth |
+| Scroll | Zoom |
+| Space | Pause |
+| B | Freeze the body |
+| Up / Down | Steps per frame |
+| R | Reset |
+| F | Follow the body on or off |
+
+![The app](docs/images/app.png)
+
 ## Tests
 
 ```sh
