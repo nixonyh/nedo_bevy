@@ -376,6 +376,24 @@ impl GpuNetwork {
         pass.dispatch_workgroups(counts[stage], 1, 1);
     }
 
+    /// Clears the last gradient and update and restores the initial
+    /// step scale.
+    pub fn reset_history(&self, queue: &wgpu::Queue) {
+        queue.write_buffer(
+            &self.history,
+            0,
+            &vec![0u8; 2 * 16 * self.vertices],
+        );
+        let log_scale = INITIAL_SCALE.ln();
+        queue.write_buffer(
+            &self.scratch,
+            16,
+            bytemuck::cast_slice::<f32, u8>(&[
+                log_scale, log_scale, log_scale, 0.0,
+            ]),
+        );
+    }
+
     /// Byte offset of the update in [`Self::output`].
     pub fn update_offset(&self) -> u64 {
         (self.vertices * 16) as u64

@@ -14,7 +14,7 @@ optimizer, energy gradients and collision handling.
    upstream PyTorch. Done.
 2. The network as WGSL compute passes, checked against the CPU reference.
    Done.
-3. Energy gradients and the solver loop on the GPU, without contact.
+3. Energy gradients and the solver loop on the GPU, without contact. Done.
 4. The *Two layers* garment scene with body and cloth contact.
 
 ## Tests
@@ -49,11 +49,40 @@ queries, median of 30 frames after 3 warm-up frames.
 
 | Five network calls, *Two layers* graph (23,059 vertices) | Time |
 | :--- | ---: |
-| nedo_bevy, WGSL, f32 | 9.66 ms |
+| nedo_bevy, WGSL, f32 | 4.69 ms |
 | NeDO-Metal, MLX and Metal, f16, Apple M1 | 30.45 ms |
 
 ```sh
 cargo run --release --bin bench_network -- --frames 30
+```
+
+### Hanging sheet (paper Fig. 29)
+
+A 32 x 32 sheet (1,024 vertices) held at two corners falls from the flat
+state for 100 steps (0.33 s). The next step runs 30 iterations, and
+`tools/analysis/sheet_convergence.py` measures the energy above the
+minimum of that step, found with Newton's method in float64, relative to
+the start. The paper does not give the size or material of its sheet. With
+the default material, a 0.62 m sheet has a condition number of 679 at the
+minimum, close to the paper's 709.
+
+| After 30 iterations | Energy gap left |
+| :--- | ---: |
+| nedo_bevy, history carried over from the previous step, as upstream | 4.9e-7 |
+| nedo_bevy, history reset at the start of the step | 2.9e-4 |
+| Paper, NeDO | 9.7e-6 |
+| Float32 rounding of the minimum | 3.0e-8 |
+
+![Energy gap per iteration](docs/images/sheet_convergence.png)
+![The sheet after the test step](docs/images/sheet_state.png)
+
+A step of 30 iterations takes 4.15 ms of GPU time (median of 100 steps).
+
+```sh
+cargo run --release --bin hanging_sheet -- --frames 100 --size 0.62 \
+  --output research/out/sheet/hanging_sheet.safetensors
+research/venv/bin/python -I tools/analysis/sheet_convergence.py \
+  research/out/sheet/hanging_sheet.safetensors research/out/sheet
 ```
 
 The benchmark reads `research/data/two_layers.safetensors`. To make it,

@@ -1,10 +1,11 @@
 //! Times five network calls on the Two layers garment graph.
 //!
-//! Usage: bench_network --frames N [--scene PATH]
+//! Usage: bench_network --frames N [--scene PATH | --sheet SIDE]
 
 use std::path::PathBuf;
 use std::time::Instant;
 
+use nedo_bevy::cloth::Cloth;
 use nedo_bevy::gpu::network::{GpuNetwork, STAGES, vec4s};
 use nedo_bevy::gpu::{Gpu, GpuTimer, percentile};
 use nedo_bevy::graph::MeshGraph;
@@ -18,6 +19,7 @@ fn main() {
     let mut frames = None;
     let mut scene =
         PathBuf::from("research/data/two_layers.safetensors");
+    let mut sheet = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -29,6 +31,10 @@ fn main() {
                 scene =
                     PathBuf::from(args.next().expect("scene path"))
             }
+            "--sheet" => {
+                sheet =
+                    args.next().and_then(|v| v.parse::<usize>().ok())
+            }
             _ => panic!("unknown argument {arg}"),
         }
     }
@@ -38,16 +44,30 @@ fn main() {
         "--frames must be 1..={MAX_FRAMES}"
     );
 
-    let scene = TwoLayers::load(&scene).expect("scene loads");
-    let n = scene.rest.len();
-    let graph = MeshGraph::from_triangles(&scene.triangles, n);
+    let (positions, triangles) = match sheet {
+        Some(side) => {
+            let cloth = Cloth::hanging_sheet(side);
+            let rest = cloth
+                .rest
+                .iter()
+                .map(|p| p.map(|c| c as f32))
+                .collect::<Vec<_>>();
+            (rest, cloth.faces)
+        }
+        None => {
+            let scene = TwoLayers::load(&scene).expect("scene loads");
+            (scene.positions, scene.triangles)
+        }
+    };
+    let n = positions.len();
+    let graph = MeshGraph::from_triangles(&triangles, n);
     let gpu = Gpu::headless().expect("GPU available");
     assert!(gpu.has_timestamps(), "timestamp queries unavailable");
     println!(
         "{} ({:?}): {n} vertices, {} triangles, max degree {}",
         gpu.adapter_info.name,
         gpu.adapter_info.backend,
-        scene.triangles.len(),
+        triangles.len(),
         graph.max_degree()
     );
     let net = GpuNetwork::new(
@@ -59,8 +79,7 @@ fn main() {
 
     // Deterministic gradient: gravity plus a smooth per-vertex
     // pattern.
-    let gradient = scene
-        .positions
+    let gradient = positions
         .iter()
         .map(|p| {
             [

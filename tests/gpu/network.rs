@@ -1,5 +1,5 @@
 //! Compares the WGSL network with the CPU reference on the fixture
-//! inputs. All GPU work runs from one test so jobs never overlap.
+//! inputs.
 
 use std::collections::BTreeMap;
 
@@ -11,7 +11,7 @@ use nedo_bevy::weights::Weights;
 use safetensors::{Dtype, SafeTensors};
 
 const FIXTURE: &[u8] =
-    include_bytes!("fixtures/network_reference.safetensors");
+    include_bytes!("../fixtures/network_reference.safetensors");
 const ATOL: f32 = 2e-6;
 const RTOL: f32 = 1e-4;
 
@@ -116,9 +116,7 @@ fn upload(
     );
 }
 
-#[test]
-fn gpu_network_matches_cpu() {
-    let gpu = Gpu::headless().expect("GPU available");
+pub fn network_matches_cpu(gpu: &Gpu) {
     println!(
         "adapter: {} ({:?})",
         gpu.adapter_info.name, gpu.adapter_info.backend
@@ -159,8 +157,8 @@ fn gpu_network_matches_cpu() {
             let cpu = network::forward(
                 &weights, &graph, &gradient, &history, &pinned,
             );
-            upload(&gpu, &net, &gradient, &history);
-            run(&gpu, &net);
+            upload(gpu, &net, &gradient, &history);
+            run(gpu, &net);
             let output = gpu.read::<[f32; 4]>(&net.output, 0, 2 * n);
             let direction = output[..n]
                 .iter()

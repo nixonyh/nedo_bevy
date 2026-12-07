@@ -133,19 +133,64 @@ struct Block {
 }
 
 // Rows 4q..4q+3, columns 4c..4c+3 of `src` times a weight matrix whose
-// row k starts at w[off + k * stride].
+// row k starts at w[off + k * stride]. `k_len` is a multiple of 8; eight
+// rows are loaded before they are used.
 fn matmul(src: u32, k_len: u32, off: u32, stride: u32, q: u32, c: u32) -> Block {
     var r0 = vec4<f32>(0.0);
     var r1 = vec4<f32>(0.0);
     var r2 = vec4<f32>(0.0);
     var r3 = vec4<f32>(0.0);
-    for (var k = 0u; k < k_len; k++) {
-        let a = sh[src + k * QUADS + q];
-        let b = w[off + k * stride + c];
-        r0 = fma(vec4<f32>(a.x), b, r0);
-        r1 = fma(vec4<f32>(a.y), b, r1);
-        r2 = fma(vec4<f32>(a.z), b, r2);
-        r3 = fma(vec4<f32>(a.w), b, r3);
+    for (var k = 0u; k < k_len; k += 8u) {
+        let wk = off + k * stride + c;
+        let sk = src + k * QUADS + q;
+        let b0 = w[wk + 0u * stride];
+        let b1 = w[wk + 1u * stride];
+        let b2 = w[wk + 2u * stride];
+        let b3 = w[wk + 3u * stride];
+        let b4 = w[wk + 4u * stride];
+        let b5 = w[wk + 5u * stride];
+        let b6 = w[wk + 6u * stride];
+        let b7 = w[wk + 7u * stride];
+        let a0 = sh[sk + 0u * QUADS];
+        let a1 = sh[sk + 1u * QUADS];
+        let a2 = sh[sk + 2u * QUADS];
+        let a3 = sh[sk + 3u * QUADS];
+        let a4 = sh[sk + 4u * QUADS];
+        let a5 = sh[sk + 5u * QUADS];
+        let a6 = sh[sk + 6u * QUADS];
+        let a7 = sh[sk + 7u * QUADS];
+        r0 = fma(vec4<f32>(a0.x), b0, r0);
+        r1 = fma(vec4<f32>(a0.y), b0, r1);
+        r2 = fma(vec4<f32>(a0.z), b0, r2);
+        r3 = fma(vec4<f32>(a0.w), b0, r3);
+        r0 = fma(vec4<f32>(a1.x), b1, r0);
+        r1 = fma(vec4<f32>(a1.y), b1, r1);
+        r2 = fma(vec4<f32>(a1.z), b1, r2);
+        r3 = fma(vec4<f32>(a1.w), b1, r3);
+        r0 = fma(vec4<f32>(a2.x), b2, r0);
+        r1 = fma(vec4<f32>(a2.y), b2, r1);
+        r2 = fma(vec4<f32>(a2.z), b2, r2);
+        r3 = fma(vec4<f32>(a2.w), b2, r3);
+        r0 = fma(vec4<f32>(a3.x), b3, r0);
+        r1 = fma(vec4<f32>(a3.y), b3, r1);
+        r2 = fma(vec4<f32>(a3.z), b3, r2);
+        r3 = fma(vec4<f32>(a3.w), b3, r3);
+        r0 = fma(vec4<f32>(a4.x), b4, r0);
+        r1 = fma(vec4<f32>(a4.y), b4, r1);
+        r2 = fma(vec4<f32>(a4.z), b4, r2);
+        r3 = fma(vec4<f32>(a4.w), b4, r3);
+        r0 = fma(vec4<f32>(a5.x), b5, r0);
+        r1 = fma(vec4<f32>(a5.y), b5, r1);
+        r2 = fma(vec4<f32>(a5.z), b5, r2);
+        r3 = fma(vec4<f32>(a5.w), b5, r3);
+        r0 = fma(vec4<f32>(a6.x), b6, r0);
+        r1 = fma(vec4<f32>(a6.y), b6, r1);
+        r2 = fma(vec4<f32>(a6.z), b6, r2);
+        r3 = fma(vec4<f32>(a6.w), b6, r3);
+        r0 = fma(vec4<f32>(a7.x), b7, r0);
+        r1 = fma(vec4<f32>(a7.y), b7, r1);
+        r2 = fma(vec4<f32>(a7.z), b7, r2);
+        r3 = fma(vec4<f32>(a7.w), b7, r3);
     }
     return Block(r0, r1, r2, r3);
 }

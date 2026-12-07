@@ -1,6 +1,7 @@
 //! GPU context and helpers shared by the compute modules.
 
 pub mod network;
+pub mod solver;
 
 use std::time::Duration;
 
