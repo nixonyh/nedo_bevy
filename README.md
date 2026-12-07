@@ -23,25 +23,41 @@ optimizer, energy gradients and collision handling.
 cargo run --release --bin nedo_app
 ```
 
-The Two layers scene in a window. The solver runs on Bevy's own wgpu
-device, one command buffer per step, and the garment and body meshes read
-their positions straight from the solver's storage buffers in the vertex
-shader. Shift-dragging the cloth picks the nearest vertex on the GPU and adds
-a spring towards the mouse ray to the energy, which the network then
-minimizes.
+Two scenes in a window, paced to the wall clock (300 steps per simulated
+second, at most 10 per frame, never more than one frame of steps queued on
+the GPU):
+
+1. *Cloth on a sphere*, upstream's `sphere.yaml` with one layer: a 51 x 51
+   sheet (2,601 vertices) dropped onto a ball on the ground; the ball spins
+   once after two seconds. Upstream uses 15 iterations; the app uses 5, which
+   stayed stable through the whole sequence and takes 2.39 ms per step
+   (median of 1,800 steps), so it runs in real time with room to spare. At 15
+   iterations a step takes 6.5 ms.
+2. *Two layers*, about 0.3x real time at 13 ms per step.
+
+The solver runs on Bevy's own wgpu device, one command buffer per step, and
+the meshes read their positions straight from the solver's storage buffers in
+the vertex shader. Shift-dragging the cloth picks the nearest vertex on the
+GPU and adds a spring towards the mouse ray to the energy, which the network
+then minimizes.
 
 | Input | Action |
 | :--- | :--- |
+| 1 / 2 | Cloth on a sphere / Two layers |
 | Left drag | Orbit |
 | Shift + left drag | Pull the cloth |
 | Scroll | Zoom |
 | Space | Pause |
 | B | Freeze the body |
-| Up / Down | Steps per frame |
+| Up / Down | Speed x2 / x0.5 |
 | R | Reset |
 | F | Follow the body on or off |
 
-![The app](docs/images/app.png)
+![Cloth on a sphere](docs/images/app_sphere.png)
+![Two layers](docs/images/app.png)
+
+`two_layers --sphere --iterations 5 --frames 1800` runs the sphere scene
+headless.
 
 ## Tests
 

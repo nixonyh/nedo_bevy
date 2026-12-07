@@ -63,6 +63,24 @@ pub struct GarmentConfig {
 }
 
 impl GarmentConfig {
+    /// Upstream `examples/configs/sphere.yaml` over `config.yaml`,
+    /// which uses 15 iterations.
+    pub fn sphere(iterations: usize) -> Self {
+        Self {
+            iterations,
+            body_radius: 0.002,
+            body_stiffness: 1000.0,
+            body_friction: 0.6,
+            cloth_radius: 0.002,
+            cloth_stiffness: 1000.0,
+            cloth_friction: 0.6,
+            friction_eps: 0.01,
+            query_radius: 0.02,
+            edge_epsilon: 1e-5,
+            dat_gamma: 0.85,
+        }
+    }
+
     /// Upstream `examples/configs/two-layers.yaml` over
     /// `config.yaml`.
     pub fn two_layers() -> Self {

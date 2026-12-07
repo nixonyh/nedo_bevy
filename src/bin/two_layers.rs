@@ -10,13 +10,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use nedo_bevy::cloth::{Cloth, Material, Physics};
-use nedo_bevy::gpu::garment::{
-    GarmentConfig, GarmentInputs, GpuGarment, Step,
-};
+use nedo_bevy::gpu::garment::{GarmentInputs, GpuGarment, Step};
 use nedo_bevy::gpu::{Gpu, GpuTimer, percentile};
 use nedo_bevy::output::{Tensor, write, xyz};
-use nedo_bevy::scene::TwoLayers;
+use nedo_bevy::scene::ClothScene;
 use nedo_bevy::weights::Weights;
 use safetensors::Dtype;
 
@@ -30,6 +27,8 @@ fn main() {
     let mut output =
         PathBuf::from("research/out/two_layers/rollout.safetensors");
     let mut profile = false;
+    let mut drape = false;
+    let mut iterations = 15;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -46,6 +45,13 @@ fn main() {
                     PathBuf::from(args.next().expect("output path"))
             }
             "--profile" => profile = true,
+            "--sphere" => drape = true,
+            "--iterations" => {
+                iterations = args
+                    .next()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .expect("iterations")
+            }
             _ => panic!("unknown argument {arg}"),
         }
     }
@@ -55,38 +61,26 @@ fn main() {
         "--frames must be 1..={MAX_FRAMES}"
     );
 
-    let scene = TwoLayers::load(&scene_path).expect("scene loads");
-    let n = scene.rest.len();
-    let material = Material {
-        density: 0.25,
-        tri_ke: 15.0,
-        tri_ka: 25.0,
-        edge_ke: 0.0005,
+    let scene = if drape {
+        ClothScene::sphere(1, iterations)
+    } else {
+        ClothScene::two_layers(&scene_path).expect("scene loads")
     };
-    let physics = Physics::default();
-    let cloth = Cloth::new(
-        scene
-            .rest
-            .iter()
-            .map(|p| p.map(f64::from))
-            .collect::<Vec<_>>(),
-        scene.triangles.clone(),
-        vec![false; n],
-        material,
-        physics,
-    );
+    let n = scene.vertices();
+    let cloth = &scene.cloth;
+    let physics = cloth.physics;
     let gpu = Gpu::headless().expect("GPU available");
     let built = Instant::now();
     let garment = GpuGarment::new(
         &gpu.device,
         &Weights::released(),
         GarmentInputs {
-            cloth: &cloth,
+            cloth,
             positions: &scene.positions,
             velocities: &scene.velocities,
             body_frames: &scene.body_frames,
             body_triangles: &scene.body_triangles,
-            config: GarmentConfig::two_layers(),
+            config: scene.config,
         },
     );
     println!(
@@ -271,10 +265,7 @@ fn main() {
                 &triangles,
             ),
         ),
-        (
-            "components",
-            Tensor::new(Dtype::U32, &[n], &scene.component),
-        ),
+        ("components", Tensor::new(Dtype::U32, &[n], &scene.layers)),
         (
             "step_ms",
             Tensor::new(Dtype::F64, &[gpu_ms.len()], &gpu_ms),

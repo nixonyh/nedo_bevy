@@ -1,10 +1,11 @@
-//! Interactive Two layers scene in a window. The solver runs on
-//! Bevy's GPU device and the meshes read their positions straight
-//! from the solver's storage buffers.
+//! Interactive NeDO scenes in a window. The solver runs on Bevy's GPU
+//! device and the meshes read their positions straight from the
+//! solver's storage buffers.
 //!
 //! Usage: nedo_app [--scene PATH]
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
@@ -25,18 +26,17 @@ use bevy::render::render_resource::{
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::shader::ShaderRef;
 use bevy::window::PrimaryWindow;
-use nedo_bevy::cloth::{Cloth, Material as ClothMaterial, Physics};
 use nedo_bevy::gpu::garment::{
-    GarmentConfig, GarmentInputs, GpuGarment, Interaction, Step,
+    GarmentInputs, GpuGarment, Interaction, Step,
 };
-use nedo_bevy::scene::TwoLayers;
+use nedo_bevy::scene::ClothScene;
 use nedo_bevy::weights::Weights;
 
 const SHADER: &str = "shaders/storage_mesh.wesl";
 const GRAB_STIFFNESS: f32 = 20.0;
-const MAX_STEPS_PER_FRAME: usize = 8;
-const WAIT_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(5);
+const MAX_STEPS_PER_FRAME: usize = 10;
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STEPS_PER_SECOND: f64 = 300.0;
 
 /// A mesh drawn from vertex positions in a storage buffer.
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -70,54 +70,62 @@ impl Material for StorageMeshMaterial {
     }
 }
 
-/// The scene on the CPU, kept for resets.
+/// The scenes on the CPU, kept for resets.
 #[derive(Resource)]
-struct SceneData {
-    scene: TwoLayers,
-    cloth: Cloth,
-    /// Centroid of the body in each recorded frame.
-    body_centers: Vec<Vec3>,
+struct Scenes {
+    list: Vec<ClothScene>,
+    current: usize,
+    /// Centroid of the collider in each frame, per scene.
+    body_centers: Vec<Vec<Vec3>>,
 }
 
-impl SceneData {
-    /// Body centroid at `time`, from the recorded frames.
+impl Scenes {
+    fn scene(&self) -> &ClothScene {
+        &self.list[self.current]
+    }
+
+    /// Collider centroid at `time`.
     fn body_center(&self, time: f64) -> Vec3 {
-        let step = Step::at(&self.scene.body_times, time, 0.0);
-        let a = self.body_centers[step.current as usize];
-        let b = self.body_centers[step.current as usize + 1];
-        a.lerp(b, step.current_weight)
+        let step = Step::at(&self.scene().body_times, time, 0.0);
+        let centers = &self.body_centers[self.current];
+        centers[step.current as usize].lerp(
+            centers[step.current as usize + 1],
+            step.current_weight,
+        )
     }
 }
 
 /// Solver state on the GPU and playback settings.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 struct Sim {
     garment: Option<GpuGarment>,
     /// Steps since the last reset.
     steps: u64,
-    /// Time of the body motion in seconds.
-    body_time: f64,
     paused: bool,
     body_frozen: bool,
-    steps_per_frame: usize,
+    /// Simulated seconds per wall-clock second.
+    speed: f64,
+    /// Steps owed to the wall clock.
+    owed: f64,
+    /// Body time in seconds.
+    body_time: f64,
+    /// Steps run in the last frame.
+    last_steps: usize,
     needs_search: bool,
     grabbing: bool,
     /// Last submission of the previous frame's steps.
     in_flight: Option<wgpu::SubmissionIndex>,
 }
 
-/// Materials that bind the solver buffers.
-#[derive(Resource)]
-struct Bindings {
-    cloth: Vec<Handle<StorageMeshMaterial>>,
-    body: Handle<StorageMeshMaterial>,
-}
+/// Marks entities that belong to the current scene.
+#[derive(Component)]
+struct SceneEntity;
 
 /// Camera orbit around a focus point.
 #[derive(Resource)]
 struct Orbit {
     focus: Vec3,
-    /// Keep the focus on the body.
+    /// Keep the focus on the collider.
     follow: bool,
     yaw: f32,
     pitch: f32,
@@ -125,8 +133,10 @@ struct Orbit {
 }
 
 fn main() {
-    let mut scene_path =
-        PathBuf::from("research/data/two_layers.safetensors");
+    let mut scene_path = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/research/data/two_layers.safetensors"
+    ));
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -137,30 +147,27 @@ fn main() {
             _ => panic!("unknown argument {arg}"),
         }
     }
-    let scene = TwoLayers::load(&scene_path).expect("scene loads");
-    let n = scene.rest.len();
-    let cloth = Cloth::new(
-        scene
-            .rest
-            .iter()
-            .map(|p| p.map(f64::from))
-            .collect::<Vec<_>>(),
-        scene.triangles.clone(),
-        vec![false; n],
-        ClothMaterial {
-            density: 0.25,
-            tri_ke: 15.0,
-            tri_ka: 25.0,
-            edge_ke: 0.0005,
-        },
-        Physics::default(),
-    );
+    let mut list = vec![ClothScene::sphere(1, 5)];
+    match ClothScene::two_layers(&scene_path) {
+        Ok(scene) => list.push(scene),
+        Err(error) => println!("Two layers unavailable: {error}"),
+    }
+    let body_centers = list
+        .iter()
+        .map(|scene| {
+            scene
+                .body_frames
+                .iter()
+                .map(|frame| {
+                    frame.iter().fold(Vec3::ZERO, |sum, p| {
+                        sum + Vec3::from_array(*p)
+                    }) / frame.len() as f32
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     println!(
-        "Controls:\n  left drag      orbit\n  shift + drag   pull \
-         the cloth\n  scroll         zoom\n  space          pause\n  \
-         b              freeze the body\n  up / down      steps per \
-         frame\n  r              reset\n  f              follow the \
-         body on or off"
+        "Controls:\n  1 / 2          cloth on a sphere / Two layers\n  left drag      orbit\n  shift + drag   pull the cloth\n  scroll         zoom\n  space          pause\n  b              freeze the body\n  up / down      speed x2 / x0.5\n  r              reset\n  f              follow the body on or off"
     );
     App::new()
         .add_plugins((
@@ -184,80 +191,53 @@ fn main() {
             MaterialPlugin::<StorageMeshMaterial>::default(),
         ))
         .insert_resource(ClearColor(Color::srgb(0.11, 0.12, 0.14)))
-        .insert_resource(SceneData {
-            body_centers: scene
-                .body_frames
-                .iter()
-                .map(|frame| {
-                    frame.iter().fold(Vec3::ZERO, |sum, p| {
-                        sum + Vec3::from_array(*p)
-                    }) / frame.len() as f32
-                })
-                .collect::<Vec<_>>(),
-            scene,
-            cloth,
+        .insert_resource(Scenes {
+            list,
+            current: 0,
+            body_centers,
         })
         .insert_resource(Sim {
-            steps_per_frame: 2,
+            garment: None,
+            steps: 0,
+            paused: false,
+            body_frozen: false,
+            speed: 1.0,
+            owed: 0.0,
+            body_time: 0.0,
+            last_steps: 0,
             needs_search: true,
-            ..default()
+            grabbing: false,
+            in_flight: None,
+        })
+        .insert_resource(Orbit {
+            focus: Vec3::new(0.0, 0.2, 0.0),
+            follow: false,
+            yaw: 0.6,
+            pitch: 0.45,
+            distance: 2.2,
         })
         .add_systems(Startup, setup)
         .add_systems(
             Update,
-            (init_sim, controls, orbit_camera, step_sim, title)
+            (controls, init_sim, orbit_camera, step_sim, title)
                 .chain(),
         )
         .run();
 }
 
-fn garment_center(data: &SceneData) -> Vec3 {
-    let n = data.scene.positions.len() as f32;
-    data.scene
-        .positions
-        .iter()
-        .fold(Vec3::ZERO, |sum, p| sum + Vec3::from_array(*p))
-        / n
-}
-
-fn setup(mut commands: Commands, data: Res<SceneData>) {
-    let focus = garment_center(&data);
-    commands.insert_resource(Orbit {
-        focus,
-        follow: true,
-        yaw: 0.0,
-        pitch: 0.15,
-        distance: 2.6,
-    });
+fn setup(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
-        Transform::from_translation(focus + Vec3::Z * 2.6),
+        Transform::from_xyz(0.0, 1.0, 2.2),
     ));
 }
 
-fn new_garment(
-    device: &RenderDevice,
-    data: &SceneData,
-) -> GpuGarment {
-    GpuGarment::new(
-        device.wgpu_device(),
-        &Weights::released(),
-        GarmentInputs {
-            cloth: &data.cloth,
-            positions: &data.scene.positions,
-            velocities: &data.scene.velocities,
-            body_frames: &data.scene.body_frames,
-            body_triangles: &data.scene.body_triangles,
-            config: GarmentConfig::two_layers(),
-        },
-    )
-}
-
-/// Creates the solver once the render device exists, then the meshes.
+/// Creates the solver and meshes of the current scene once the render
+/// device exists.
 fn init_sim(
     mut commands: Commands,
     device: Option<Res<RenderDevice>>,
-    data: Res<SceneData>,
+    scenes: Res<Scenes>,
     mut sim: ResMut<Sim>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StorageMeshMaterial>>,
@@ -268,33 +248,44 @@ fn init_sim(
     let Some(device) = device else {
         return;
     };
-    let garment = new_garment(&device, &data);
+    let scene = scenes.scene();
+    let garment = GpuGarment::new(
+        device.wgpu_device(),
+        &Weights::released(),
+        GarmentInputs {
+            cloth: &scene.cloth,
+            positions: &scene.positions,
+            velocities: &scene.velocities,
+            body_frames: &scene.body_frames,
+            body_triangles: &scene.body_triangles,
+            config: scene.config,
+        },
+    );
     let positions = Buffer::from(garment.state.clone());
-    let body_positions = Buffer::from(garment.body.clone());
+    let rest = scene.positions.clone();
 
-    // One mesh per garment layer over all vertices, so indices are
-    // global.
+    // One mesh per color over all vertices, so indices stay global.
     let colors =
         [Color::srgb(0.86, 0.38, 0.26), Color::srgb(0.27, 0.5, 0.82)];
-    let mut cloth_materials = Vec::new();
     for (layer, color) in colors.iter().enumerate() {
-        let indices = data
+        let indices = scene
             .cloth
             .faces
             .iter()
-            .filter(|f| {
-                data.scene.component[f[0] as usize] as usize == layer
-            })
+            .filter(|f| scene.layers[f[0] as usize] as usize == layer)
             .flatten()
             .copied()
             .collect::<Vec<_>>();
+        if indices.is_empty() {
+            continue;
+        }
         let mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::RENDER_WORLD,
         )
         .with_inserted_attribute(
             Mesh::ATTRIBUTE_POSITION,
-            data.scene.rest.clone(),
+            rest.clone(),
         )
         .with_inserted_indices(Indices::U32(indices));
         let material = materials.add(StorageMeshMaterial {
@@ -302,11 +293,11 @@ fn init_sim(
             color: (*color).into(),
             offset: UVec4::ZERO,
         });
-        cloth_materials.push(material.clone());
         commands.spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(material),
             NoFrustumCulling,
+            SceneEntity,
         ));
     }
     let body_mesh = Mesh::new(
@@ -315,10 +306,10 @@ fn init_sim(
     )
     .with_inserted_attribute(
         Mesh::ATTRIBUTE_POSITION,
-        data.scene.body_frames[0].clone(),
+        scene.body_frames[0].clone(),
     )
     .with_inserted_indices(Indices::U32(
-        data.scene
+        scene
             .body_triangles
             .iter()
             .flatten()
@@ -326,11 +317,11 @@ fn init_sim(
             .collect::<Vec<_>>(),
     ));
     let body = materials.add(StorageMeshMaterial {
-        positions: body_positions,
+        positions: Buffer::from(garment.body.clone()),
         color: Color::srgb(0.78, 0.76, 0.72).into(),
         // The next body follows the current one.
         offset: UVec4::new(
-            data.scene.body_frames[0].len() as u32,
+            scene.body_frames[0].len() as u32,
             0,
             0,
             0,
@@ -338,24 +329,25 @@ fn init_sim(
     });
     commands.spawn((
         Mesh3d(meshes.add(body_mesh)),
-        MeshMaterial3d(body.clone()),
+        MeshMaterial3d(body),
         NoFrustumCulling,
+        SceneEntity,
     ));
-    commands.insert_resource(Bindings {
-        cloth: cloth_materials,
-        body,
-    });
     sim.garment = Some(garment);
+    sim.steps = 0;
+    sim.owed = 0.0;
+    sim.body_time = 0.0;
+    sim.needs_search = true;
+    sim.in_flight = None;
 }
 
 fn controls(
+    mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    device: Option<Res<RenderDevice>>,
-    data: Res<SceneData>,
-    bindings: Option<Res<Bindings>>,
+    entities: Query<Entity, With<SceneEntity>>,
+    mut scenes: ResMut<Scenes>,
     mut sim: ResMut<Sim>,
     mut orbit: ResMut<Orbit>,
-    mut materials: ResMut<Assets<StorageMeshMaterial>>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
         sim.paused = !sim.paused;
@@ -364,40 +356,47 @@ fn controls(
         sim.body_frozen = !sim.body_frozen;
     }
     if keys.just_pressed(KeyCode::ArrowUp) {
-        sim.steps_per_frame =
-            (sim.steps_per_frame + 1).min(MAX_STEPS_PER_FRAME);
+        sim.speed = (sim.speed * 2.0).min(4.0);
     }
     if keys.just_pressed(KeyCode::ArrowDown) {
-        sim.steps_per_frame =
-            sim.steps_per_frame.saturating_sub(1).max(1);
+        sim.speed = (sim.speed * 0.5).max(1.0 / 16.0);
     }
     if keys.just_pressed(KeyCode::KeyF) {
         orbit.follow = !orbit.follow;
     }
-    if keys.just_pressed(KeyCode::KeyR)
-        && let (Some(device), Some(bindings)) = (device, bindings)
-    {
-        let garment = new_garment(&device, &data);
-        for handle in &bindings.cloth {
-            if let Some(mut material) = materials.get_mut(handle) {
-                material.positions =
-                    Buffer::from(garment.state.clone());
-            }
+    let mut next = None;
+    if keys.just_pressed(KeyCode::Digit1) {
+        next = Some(0);
+    }
+    if keys.just_pressed(KeyCode::Digit2) && scenes.list.len() > 1 {
+        next = Some(1);
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        next = Some(scenes.current);
+    }
+    if let Some(index) = next {
+        // Finish queued work before dropping the solver buffers.
+        sim.in_flight = None;
+        sim.garment = None;
+        for entity in &entities {
+            commands.entity(entity).despawn();
         }
-        if let Some(mut material) = materials.get_mut(&bindings.body)
-        {
-            material.positions = Buffer::from(garment.body.clone());
+        if index != scenes.current {
+            scenes.current = index;
+            orbit.follow = index == 1;
+            orbit.focus = if index == 1 {
+                scenes.body_center(0.0)
+            } else {
+                Vec3::new(0.0, 0.2, 0.0)
+            };
+            orbit.distance = if index == 1 { 2.6 } else { 2.2 };
         }
-        sim.garment = Some(garment);
-        sim.steps = 0;
-        sim.body_time = 0.0;
-        sim.needs_search = true;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn orbit_camera(
-    data: Res<SceneData>,
+    scenes: Res<Scenes>,
     sim: Res<Sim>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -416,7 +415,7 @@ fn orbit_camera(
     orbit.distance = (orbit.distance * (1.0 - scroll.delta.y * 0.02))
         .clamp(0.3, 8.0);
     if orbit.follow {
-        orbit.focus = data.body_center(sim.body_time);
+        orbit.focus = scenes.body_center(sim.body_time);
     }
     let direction = Vec3::new(
         orbit.yaw.sin() * orbit.pitch.cos(),
@@ -431,12 +430,14 @@ fn orbit_camera(
     }
 }
 
-/// Records and submits this frame's steps, one command buffer each.
+/// Records and submits the steps the wall clock asks for, one command
+/// buffer each, with at most one frame of steps queued.
 #[allow(clippy::too_many_arguments)]
 fn step_sim(
+    time: Res<Time>,
     queue: Option<Res<RenderQueue>>,
     render_device: Option<Res<RenderDevice>>,
-    data: Res<SceneData>,
+    scenes: Res<Scenes>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     window: Query<&Window, With<PrimaryWindow>>,
@@ -452,8 +453,6 @@ fn step_sim(
         return;
     };
     let device = render_device.wgpu_device();
-    // Keep at most one frame of steps queued so the GPU never falls
-    // behind the input.
     if let Some(index) = sim.in_flight.take()
         && device
             .poll(wgpu::PollType::Wait {
@@ -468,6 +467,7 @@ fn step_sim(
         );
         sim.paused = true;
     }
+
     let shift = keys.pressed(KeyCode::ShiftLeft)
         || keys.pressed(KeyCode::ShiftRight);
     let drag = shift && buttons.pressed(MouseButton::Left);
@@ -495,21 +495,29 @@ fn step_sim(
         garment.record_pick(
             &mut encoder.begin_compute_pass(&Default::default()),
         );
-        queue.submit([encoder.finish()]);
+        sim.in_flight = Some(queue.submit([encoder.finish()]));
     }
+    sim.last_steps = 0;
     if sim.paused {
+        sim.owed = 0.0;
         return;
     }
-    let dt = data.cloth.physics.dt;
-    let duration = *data.scene.body_times.last().unwrap_or(&0.0) - dt;
-    for _ in 0..sim.steps_per_frame {
-        if !sim.body_frozen {
-            sim.body_time = (sim.body_time + dt) % duration.max(dt);
-        }
+    // Steps owed to the wall clock, dropping any backlog beyond a
+    // frame.
+    sim.owed = (sim.owed
+        + time.delta_secs_f64() * STEPS_PER_SECOND * sim.speed)
+        .min(MAX_STEPS_PER_FRAME as f64);
+    let steps = sim.owed.floor() as usize;
+    sim.owed -= steps as f64;
+    let scene = scenes.scene();
+    let dt = scene.cloth.physics.dt;
+    for _ in 0..steps {
         let step = if sim.body_frozen {
-            Step::at(&data.scene.body_times, sim.body_time, 0.0)
+            Step::at(&scene.body_times, sim.body_time, 0.0)
         } else {
-            Step::at(&data.scene.body_times, sim.body_time - dt, dt)
+            let step = Step::at(&scene.body_times, sim.body_time, dt);
+            sim.body_time += dt;
+            step
         };
         garment.set_step(&queue, step);
         let mut encoder =
@@ -522,27 +530,27 @@ fn step_sim(
         sim.needs_search = false;
         sim.steps += 1;
     }
+    sim.last_steps = steps;
 }
 
 fn title(
     time: Res<Time>,
+    scenes: Res<Scenes>,
     sim: Res<Sim>,
     mut window: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let Ok(mut window) = window.single_mut() else {
         return;
     };
-    let fps = 1.0 / time.delta_secs().max(1e-6);
-    let rate = if sim.paused {
-        0.0
-    } else {
-        fps * sim.steps_per_frame as f32 / 300.0
-    };
+    let fps = 1.0 / time.delta_secs_f64().max(1e-6);
+    let rate = fps * sim.last_steps as f64 / STEPS_PER_SECOND;
     window.title = format!(
-        "NeDO Two layers | step {} | {} steps/frame | {fps:.0} fps \
-         | {rate:.2}x real time{}{}",
+        "NeDO {} | {} vertices | step {} | {fps:.0} fps | \
+         {rate:.2}x real time (target {}x){}{}",
+        scenes.scene().name,
+        scenes.scene().vertices(),
         sim.steps,
-        sim.steps_per_frame,
+        sim.speed,
         if sim.paused { " | paused" } else { "" },
         if sim.body_frozen {
             " | body frozen"
