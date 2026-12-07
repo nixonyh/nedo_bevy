@@ -190,6 +190,34 @@ fn main() {
     );
     println!("{counters:?}");
     if profile {
+        let search_timer = GpuTimer::new(
+            &gpu.device,
+            1 + GpuGarment::SEARCH_PASSES.len() as u32,
+        );
+        let mut sums = vec![0.0; 1 + GpuGarment::SEARCH_PASSES.len()];
+        for _ in 0..10 {
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&Default::default());
+            garment
+                .record_profiled_search(&mut encoder, &search_timer);
+            search_timer.resolve(&mut encoder);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.wait();
+            for (sum, t) in
+                sums.iter_mut().zip(search_timer.read(&gpu))
+            {
+                *sum += t / 10.0;
+            }
+        }
+        println!("one forced search, mean of 10, ms:");
+        for (name, t) in ["arm"]
+            .iter()
+            .chain(GpuGarment::SEARCH_PASSES.iter())
+            .zip(&sums)
+        {
+            println!("  {name:<14} {t:7.3}");
+        }
         println!("phases, mean ms per step:");
         for (name, samples) in GpuGarment::PHASES.iter().zip(&phases)
         {

@@ -771,6 +771,45 @@ impl GpuGarment {
         self.indirect(pass, "query_ee", ARG_E);
     }
 
+    /// Search passes after `arm`, in order.
+    pub const SEARCH_PASSES: [&'static str; 11] = [
+        "snapshot",
+        "grid_extent",
+        "grid_keys",
+        "scan_blocks",
+        "scan_sums",
+        "scan_add",
+        "grid_scatter",
+        "grid_sort",
+        "query_vt",
+        "query_ft",
+        "query_ee",
+    ];
+
+    /// Records a forced search with each pass in its own timed pass.
+    pub fn record_profiled_search(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        timer: &GpuTimer,
+    ) {
+        let mut index = 0;
+        timed(encoder, timer, &mut index, |pass| {
+            self.dispatch(pass, "request_search", 1, 1);
+            pass.set_bind_group(1, &self.arm_group, &[]);
+            pass.set_pipeline(&self.pipelines[stage("arm")]);
+            pass.dispatch_workgroups(1, 1, 1);
+        });
+        let slots = [
+            ARG_N, ARG_GRID, ARG_GRID, ARG_SCAN, ARG_ONE, ARG_SCAN,
+            ARG_GRID, ARG_CELLS, ARG_N, ARG_F, ARG_E,
+        ];
+        for (name, slot) in Self::SEARCH_PASSES.iter().zip(slots) {
+            timed(encoder, timer, &mut index, |pass| {
+                self.indirect(pass, name, slot)
+            });
+        }
+    }
+
     fn record_dat(&self, pass: &mut wgpu::ComputePass<'_>) {
         self.dispatch(
             pass,

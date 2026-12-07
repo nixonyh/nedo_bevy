@@ -162,7 +162,11 @@ research/venv/bin/python -I tools/analysis/audit_two_layers.py \
   research/out/two_layers/audit.json
 ```
 
-`--profile` times each phase in its own pass.
+`--profile` times each phase in its own pass and then ten forced searches
+pass by pass. One search takes about 2.4 ms, most of it in the row queries
+(edge rows 1.34 ms, vertex rows 0.41 ms, face rows 0.28 ms) and the per-cell
+sort (0.26 ms); building the grid takes about 0.1 ms. The edge query and the
+network are the next targets.
 
 ## License
 
