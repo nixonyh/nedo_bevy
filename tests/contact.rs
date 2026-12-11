@@ -3,7 +3,7 @@
 //! is lagged as upstream: its gradient holds the normal, load and
 //! weights fixed, so it is checked on its own.
 
-use nedo_bevy::cloth::Cloth;
+use nedo_bevy::cloth::ClothModel;
 use nedo_bevy::cpu::contact::{
     ContactConfig, body_terms, ee_terms, friction_work,
     point_triangle_distance, segment_distance, vt_terms,
@@ -118,7 +118,7 @@ impl Setup {
 fn contact_gradient_matches_finite_differences() {
     // Two 6 x 6 sheets 1.2 mm apart, 3 mm above a body plane at y =
     // 0.
-    let sheet = Cloth::hanging_square(6, 0.02);
+    let sheet = ClothModel::hanging_square(6, 0.02);
     let n = sheet.vertices();
     let mut seed = 0x853c49e6748fea9b;
     let mut x = Vec::new();

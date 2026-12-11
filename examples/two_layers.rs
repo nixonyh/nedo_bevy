@@ -85,6 +85,8 @@ fn main() {
             body_frames: &scene.body_frames,
             body_triangles: &scene.body_triangles,
             config: scene.config,
+            spheres: 0,
+            soft_pins: &[],
             external_body: false,
         },
     );

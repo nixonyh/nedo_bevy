@@ -107,7 +107,7 @@ impl Reader<'_> {
 /// Everything the garment solver needs for one scene.
 pub struct ClothScene {
     pub name: &'static str,
-    pub cloth: crate::cloth::Cloth,
+    pub cloth: crate::cloth::ClothModel,
     pub positions: Vec<[f32; 3]>,
     pub velocities: Vec<[f32; 3]>,
     /// Color index of each vertex.
@@ -161,7 +161,7 @@ impl ClothScene {
     ) -> Result<Self, String> {
         let scene = TwoLayers::load(path)?;
         let n = scene.rest.len();
-        let cloth = crate::cloth::Cloth::new(
+        let cloth = crate::cloth::ClothModel::new(
             scene
                 .rest
                 .iter()
@@ -222,7 +222,7 @@ impl ClothScene {
             }
         }
         let vertices = rest.len();
-        let cloth = crate::cloth::Cloth::new(
+        let cloth = crate::cloth::ClothModel::new(
             rest.clone(),
             faces,
             vec![false; vertices],

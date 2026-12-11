@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use nedo_bevy::cloth::Cloth;
-use nedo_bevy::gpu::network::{GpuNetwork, STAGES, vec4s};
+use nedo_bevy::cloth::ClothModel;
+use nedo_bevy::gpu::network::{GpuNetwork, Precision, STAGES, vec4s};
 use nedo_bevy::gpu::{Gpu, GpuTimer, percentile};
 use nedo_bevy::graph::MeshGraph;
 use nedo_bevy::scene::TwoLayers;
@@ -20,6 +20,7 @@ fn main() {
     let mut scene =
         PathBuf::from("research/data/two_layers.safetensors");
     let mut sheet = None;
+    let mut precision = Precision::Full;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -31,6 +32,7 @@ fn main() {
                 scene =
                     PathBuf::from(args.next().expect("scene path"))
             }
+            "--half" => precision = Precision::Half,
             "--sheet" => {
                 sheet =
                     args.next().and_then(|v| v.parse::<usize>().ok())
@@ -46,7 +48,7 @@ fn main() {
 
     let (positions, triangles) = match sheet {
         Some(side) => {
-            let cloth = Cloth::hanging_sheet(side);
+            let cloth = ClothModel::hanging_sheet(side);
             let rest = cloth
                 .rest
                 .iter()
@@ -75,6 +77,8 @@ fn main() {
         &Weights::released(),
         &graph,
         &vec![false; n],
+        precision,
+        None,
     );
 
     // Deterministic gradient: gravity plus a smooth per-vertex

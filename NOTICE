@@ -33,7 +33,7 @@ benchmarks/audit_two_layers.py. It calls libigl's CGAL bindings, which are
 GPL-licensed; the audit is a separate research tool and is not part of the
 crate.
 
-The WGSL error function in src/shaders/network.wgsl ports erff from FreeBSD
+The WGSL error function in src/shaders/gelu.wgsl ports erff from FreeBSD
 msun s_erff.c (by way of the Rust libm crate):
 
   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.

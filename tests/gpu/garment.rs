@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use nedo_bevy::cloth::{
-    Cloth, Material, Physics, add, cross, dot, norm, scale, sub,
+    ClothModel, Material, Physics, add, cross, dot, norm, scale, sub,
 };
 use nedo_bevy::cpu::contact::{
     ContactConfig, body_terms, ee_terms, triangle_closest_point,
@@ -84,7 +84,7 @@ pub fn two_layers_matches_cpu(gpu: &Gpu) {
         tri_ka: 25.0,
         edge_ke: 0.0005,
     };
-    let cloth = Cloth::new(
+    let cloth = ClothModel::new(
         scene
             .rest
             .iter()
@@ -106,6 +106,8 @@ pub fn two_layers_matches_cpu(gpu: &Gpu) {
             body_frames: &scene.body_frames,
             body_triangles: &scene.body_triangles,
             config,
+            spheres: 0,
+            soft_pins: &[],
             external_body: false,
         },
     );

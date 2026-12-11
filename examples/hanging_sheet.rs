@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use nedo_bevy::cloth::Cloth;
+use nedo_bevy::cloth::ClothModel;
 use nedo_bevy::gpu::solver::{GpuSolver, Region};
 use nedo_bevy::gpu::{Gpu, GpuTimer, percentile};
 use nedo_bevy::weights::Weights;
@@ -94,7 +94,7 @@ fn main() {
         "--frames must be at most {MAX_FRAMES}"
     );
 
-    let cloth = Cloth::hanging_square(SIDE, size);
+    let cloth = ClothModel::hanging_square(SIDE, size);
     let n = cloth.vertices();
     let rest = cloth
         .rest

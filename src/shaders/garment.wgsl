@@ -12,7 +12,7 @@ struct Params {
     body_vertices: u32,
     body_faces: u32,
     nodes: u32,
-    pad0: u32,
+    spheres: u32,
     dt: f32,
     gravity: f32,
     mu: f32,
@@ -33,13 +33,20 @@ struct Params {
     // 1 to take the inside/outside sign from the closest face normal, for
     // an open body; 0 for Warp's parity ray.
     sign_by_normal: f32,
-    pad2: f32,
-    pad3: f32,
+    // Deepest penetration of an open body that counts as contact.
+    max_depth: f32,
+    // Offset of the spheres in `body_frames`.
+    sphere_base: u32,
     // Offsets into `topo`.
     topo_edges: u32,
     topo_elements: u32,
     topo_faces: u32,
     topo_edge_list: u32,
+    // Gap below which the body pushes no harder.
+    body_min_gap: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 // Body frames and blend weights of this step.
@@ -86,7 +93,8 @@ struct Interact {
 @group(0) @binding(7) var<storage, read_write> gradient: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read_write> history: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read> proposal: array<vec4<f32>>;
-// Recorded body vertices, [frame][vertex][3].
+// Recorded body vertices, [frame][vertex][3], then the collider spheres
+// at the start and the end of the keyframe, [2][sphere][center, radius].
 @group(0) @binding(10) var<storage, read> body_frames: array<f32>;
 // [0, B) current body, [B, 2B) next body.
 @group(0) @binding(11) var<storage, read_write> body: array<vec4<f32>>;
@@ -128,8 +136,12 @@ const DISP: u32 = 8u;
 const RESULT: u32 = 9u;
 const VERTEX: u32 = 10u;
 const ORIGIN: u32 = 11u;
-// Pin targets of this step, written by the CPU.
-const PIN_TARGET: u32 = 12u;
+// Pin targets at the start and the end of the keyframe, written by the
+// CPU.
+const PIN_FROM: u32 = 12u;
+const PIN_TO: u32 = 13u;
+// Vertex normals for drawing, written by `normals`.
+const NORMAL: u32 = 14u;
 
 // Flags after the fractions in `atomics`.
 const REFRESH: u32 = 0u;
@@ -463,32 +475,82 @@ fn crossings(p: vec3<f32>, ray: vec3<f32>) -> i32 {
     return hits % 2;
 }
 
-@compute @workgroup_size(64)
-fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if i >= params.n {
-        return;
-    }
-    let p = state[at(X, i)].xyz;
+// A contact plane on the collider, with the signed distance to it and the
+// motion of its point over the step.
+struct Plane {
+    gap: f32,
+    point: vec3<f32>,
+    normal: vec3<f32>,
+    motion: vec3<f32>,
+}
+
+fn no_plane(p: vec3<f32>) -> Plane {
     let up = vec3<f32>(0.0, 1.0, 0.0);
+    return Plane(1.0e8, p - 1.0e8 * up, up, vec3<f32>(0.0));
+}
+
+fn hint_slot(i: u32) -> u32 {
+    return 3u * (CELLS + 1u) + 2u * (params.faces + params.n + params.edges) + 3u * BLOCKS + i;
+}
+
+fn sphere_at(s: u32, weight: f32) -> vec4<f32> {
+    let a = params.sphere_base + 4u * s;
+    let b = a + 4u * params.spheres;
+    let first = vec4<f32>(body_frames[a], body_frames[a + 1u], body_frames[a + 2u], body_frames[a + 3u]);
+    let last = vec4<f32>(body_frames[b], body_frames[b + 1u], body_frames[b + 2u], body_frames[b + 3u]);
+    return mix(first, last, weight);
+}
+
+// The plane on the sphere that `p` is deepest in or closest to.
+fn sphere_plane(p: vec3<f32>) -> Plane {
+    var best = no_plane(p);
+    var nearest = 0u;
+    for (var s = 0u; s < params.spheres; s++) {
+        let sphere = sphere_at(s, step.next_weight);
+        let gap = length(p - sphere.xyz) - sphere.w;
+        if gap < best.gap {
+            best.gap = gap;
+            nearest = s;
+        }
+    }
+    if params.spheres == 0u {
+        return best;
+    }
+    let sphere = sphere_at(nearest, step.next_weight);
+    let offset = p - sphere.xyz;
+    let distance = length(offset);
+    if distance > 1.0e-7 {
+        best.normal = offset / distance;
+    }
+    best.point = sphere.xyz + sphere.w * best.normal;
+    best.motion = sphere.xyz - sphere_at(nearest, step.current_weight).xyz;
+    return best;
+}
+
+// The plane at the closest point of the body mesh.
+fn mesh_plane(i: u32, p: vec3<f32>) -> Plane {
     let root_lo = bounds[0].xyz - vec3<f32>(params.cull_radius);
     let root_hi = bounds[1].xyz + vec3<f32>(params.cull_radius);
     if any(p < root_lo) || any(p > root_hi) {
-        state[at(PLANE_POINT, i)] = vec4<f32>(p - 1.0e8 * up, 0.0);
-        state[at(PLANE_MOTION, i)] = vec4<f32>(0.0);
-        state[at(PLANE_NORMAL, i)] = vec4<f32>(up, 0.0);
-        return;
+        return no_plane(p);
     }
     var best = 1.0e16;
-    let hint = bitcast<i32>(ints[3u * (CELLS + 1u) + 2u * (params.faces + params.n + params.edges) + 3u * BLOCKS + i]);
+    if params.sign_by_normal != 0.0 {
+        // Nothing past this distance is a contact of an open body.
+        best = params.cull_radius * params.cull_radius;
+    }
+    let hint = bitcast<i32>(ints[hint_slot(i)]);
     if hint >= 0 {
         let f = body_face(u32(hint));
         let hit = triangle_closest(body_point(f.x, 1u), body_point(f.y, 1u), body_point(f.z, 1u), p);
         let d = length(p - hit[0]) * 1.001 + 1.0e-4;
-        best = d * d;
+        best = min(best, d * d);
     }
     var face = -1;
     var uv = vec2<f32>(0.0);
+    // How squarely the closest face faces `p`, to choose between faces
+    // that share the closest point.
+    var squareness = 0.0;
     var stack: array<u32, 64>;
     var top = 1u;
     stack[0] = 0u;
@@ -515,11 +577,11 @@ fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
                 d_first = dr;
                 d_second = dl;
             }
-            if d_first < best && top < STACK {
+            if d_first <= best && top < STACK {
                 stack[top] = first;
                 top += 1u;
             }
-            if d_second < best && top < STACK {
+            if d_second <= best && top < STACK {
                 stack[top] = second;
                 top += 1u;
             }
@@ -532,26 +594,26 @@ fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
             let b = body_point(f.y, 1u);
             let c = body_point(f.z, 1u);
             let nrm = cross(b - a, c - a);
-            if sqrt(dot(nrm, nrm)) / (dot(b - a, b - a) + dot(c - a, c - a) + dot(c - b, c - b)) < 1.0e-6 {
+            let size = sqrt(dot(nrm, nrm));
+            if size / (dot(b - a, b - a) + dot(c - a, c - a) + dot(c - b, c - b)) < 1.0e-6 {
                 continue;
             }
             let coords = barycentric(a, b, c, p);
             let w = 1.0 - coords.x - coords.y;
             let d = coords.x * a + coords.y * b + w * c - p;
             let distance = dot(d, d);
-            if distance < best {
-                best = distance;
+            let square = abs(dot(d, nrm)) / size;
+            if distance < best * (1.0 - 1.0e-5) || (distance <= best * (1.0 + 1.0e-5) && square > squareness) {
+                best = min(best, distance);
                 face = i32(fid);
                 uv = coords;
+                squareness = square;
             }
         }
     }
-    ints[3u * (CELLS + 1u) + 2u * (params.faces + params.n + params.edges) + 3u * BLOCKS + i] = bitcast<u32>(face);
+    ints[hint_slot(i)] = bitcast<u32>(face);
     if face < 0 {
-        state[at(PLANE_POINT, i)] = vec4<f32>(p - 1.0e8 * up, 0.0);
-        state[at(PLANE_MOTION, i)] = vec4<f32>(0.0);
-        state[at(PLANE_NORMAL, i)] = vec4<f32>(up, 0.0);
-        return;
+        return no_plane(p);
     }
     let f = body_face(u32(face));
     let pa = body_point(f.x, 1u);
@@ -560,9 +622,13 @@ fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = 1.0 - uv.x - uv.y;
     let closest = uv.x * pa + uv.y * pb + w * pc;
     let relative = p - closest;
+    let distance = length(relative);
     var sign = 1.0;
     if params.sign_by_normal != 0.0 {
         sign = select(-1.0, 1.0, dot(relative, cross(pb - pa, pc - pa)) >= 0.0);
+        if sign < 0.0 && distance > params.max_depth {
+            return no_plane(p);
+        }
     } else {
         // Warp's parity ray, then a second direction on an exact edge hit.
         var parity = crossings(p, vec3<f32>(0x1.079a7cp0, 0x1.16230cp0, 0x1.08e1c4p0));
@@ -572,15 +638,29 @@ fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         sign = select(1.0, -1.0, parity == 1);
     }
-    let distance = length(relative);
     var normal = normalize(cross(pb - pa, pc - pa));
     if distance > 1.0e-7 {
         normal = sign * (relative / distance);
     }
     let motion = (pa - body_point(f.x, 0u)) * uv.x + (pb - body_point(f.y, 0u)) * uv.y + (pc - body_point(f.z, 0u)) * w;
-    state[at(PLANE_POINT, i)] = vec4<f32>(closest, 0.0);
-    state[at(PLANE_MOTION, i)] = vec4<f32>(motion, 0.0);
-    state[at(PLANE_NORMAL, i)] = vec4<f32>(normal, 0.0);
+    return Plane(sign * distance, closest, normal, motion);
+}
+
+@compute @workgroup_size(64)
+fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if i >= params.n {
+        return;
+    }
+    let p = carried(i);
+    var plane = mesh_plane(i, p);
+    let sphere = sphere_plane(p);
+    if sphere.gap < plane.gap {
+        plane = sphere;
+    }
+    state[at(PLANE_POINT, i)] = vec4<f32>(plane.point, 0.0);
+    state[at(PLANE_MOTION, i)] = vec4<f32>(plane.motion, 0.0);
+    state[at(PLANE_NORMAL, i)] = vec4<f32>(plane.normal, 0.0);
 }
 
 // ---------------------------------------------------------------------
@@ -590,6 +670,18 @@ fn pinned(v: u32) -> bool {
     return state[at(VERTEX, v)].y != 0.0;
 }
 
+// The position of vertex `v` at the start of the step, carried along by
+// the motion of its pin target. Cloth that rides on a fast limb starts
+// the step beside it, not where the limb was.
+fn carried(v: u32) -> vec3<f32> {
+    let motion = state[at(PIN_TO, v)].xyz - state[at(PIN_FROM, v)].xyz;
+    return state[at(X, v)].xyz + (step.next_weight - step.current_weight) * motion;
+}
+
+fn pin_target(v: u32) -> vec3<f32> {
+    return mix(state[at(PIN_FROM, v)].xyz, state[at(PIN_TO, v)].xyz, step.next_weight);
+}
+
 @compute @workgroup_size(256)
 fn predict(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = gid.x;
@@ -597,12 +689,18 @@ fn predict(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let x = state[at(X, v)].xyz;
+    let start = carried(v);
+    // The pairs found at the reference stay near as they move together.
+    state[at(REFERENCE, v)] += vec4<f32>(start - x, 0.0);
     var inertial = x + params.dt * state[at(V, v)].xyz;
     if pinned(v) {
-        inertial = state[at(PIN_TARGET, v)].xyz;
+        inertial = pin_target(v);
     }
     state[at(INERTIAL, v)] = vec4<f32>(inertial, 0.0);
-    dat_init(v, x, inertial);
+    dat_init(v, start, inertial);
+    // Moving on is safe, so only contact planes bound it: those of a body
+    // further away are unknown.
+    state[at(DISP, v)].w = params.cull_radius;
 }
 
 @compute @workgroup_size(256)
@@ -614,7 +712,7 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let current = pos(v);
     var proposed = current + proposal[params.n + v].xyz;
     if pinned(v) {
-        proposed = state[at(PIN_TARGET, v)].xyz;
+        proposed = pin_target(v);
     }
     dat_init(v, current, proposed);
 }
@@ -1005,9 +1103,16 @@ fn dat_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let point = origin_of(i);
     let fraction = bitcast<f32>(atomicLoad(&atomics[3u * CELLS + i]));
     let direction = disp_of(i) * fraction;
-    let reference = state[at(REFERENCE, i)].xyz;
+    var reference = state[at(REFERENCE, i)].xyz;
+    if params.cloth_radius <= 0.0 {
+        // Without cloth contact the radius only bounds one move.
+        reference = point;
+    }
     let offset = point - reference;
-    let radius = params.dat_radius;
+    var radius = params.dat_radius;
+    if params.cloth_radius <= 0.0 {
+        radius = max(radius, state[at(DISP, i)].w);
+    }
     let a = dot(direction, direction);
     let b = 2.0 * dot(offset, direction);
     let c = dot(offset, offset) - radius * radius;
@@ -1516,10 +1621,16 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         total += contrib[topo[params.topo_elements + params.n + 1u + s]].xyz;
     }
 
+    // Spring of a soft pin.
+    let pin = state[at(VERTEX, v)].z;
+    if pin > 0.0 {
+        total += pin * (p - pin_target(v));
+    }
+
     // Body contact and friction against this step's plane.
     let normal = state[at(PLANE_NORMAL, v)].xyz;
     let gap = dot(p - state[at(PLANE_POINT, v)].xyz, normal);
-    let load = contact_potential(gap, params.body_radius, params.body_stiffness).y;
+    let load = contact_potential(max(gap, params.body_min_gap), params.body_radius, params.body_stiffness).y;
     if load > 0.0 {
         let relative = p - state[at(X, v)].xyz - state[at(PLANE_MOTION, v)].xyz;
         total += -load * normal + friction_gradient(relative, normal, params.body_friction * load, params.friction_epsilon);
@@ -1563,6 +1674,23 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         total += interact.direction.w * (p - goal);
     }
     gradient[v] = vec4<f32>(total, 0.0);
+}
+
+@compute @workgroup_size(64)
+fn normals(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let v = gid.x;
+    if v >= params.n {
+        return;
+    }
+    var total = vec3<f32>(0.0);
+    let start = topo[params.topo_faces + v];
+    let end = topo[params.topo_faces + v + 1u];
+    for (var s = start; s < end; s++) {
+        let f = faces[topo[params.topo_faces + params.n + 1u + s] >> 2u].idx;
+        let a = state[at(X, f.x)].xyz;
+        total += cross(state[at(X, f.y)].xyz - a, state[at(X, f.z)].xyz - a);
+    }
+    state[at(NORMAL, v)] = vec4<f32>(total / max(length(total), 1.0e-20), 0.0);
 }
 
 // ---------------------------------------------------------------------

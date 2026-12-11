@@ -1,7 +1,7 @@
 //! Contact-free incremental potential in f64, following upstream
 //! `nedo/energy/kernels.py`.
 
-use crate::cloth::{Cloth, add, cross, dot, norm, scale, sub};
+use crate::cloth::{ClothModel, add, cross, dot, norm, scale, sub};
 
 /// Energy terms of one evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -20,7 +20,7 @@ impl Terms {
 
 /// Energy of `x` given the inertial target.
 pub fn energy(
-    cloth: &Cloth,
+    cloth: &ClothModel,
     x: &[[f64; 3]],
     inertial: &[[f64; 3]],
 ) -> Terms {
@@ -42,7 +42,7 @@ pub fn energy(
 
 /// Gradient of [`energy`] with respect to `x`.
 pub fn gradient(
-    cloth: &Cloth,
+    cloth: &ClothModel,
     x: &[[f64; 3]],
     inertial: &[[f64; 3]],
 ) -> Vec<[f64; 3]> {
@@ -69,7 +69,7 @@ pub fn gradient(
 
 /// Stretching energy of face `f`; adds its gradient when given.
 pub fn stretching(
-    cloth: &Cloth,
+    cloth: &ClothModel,
     x: &[[f64; 3]],
     f: usize,
     gradient: Option<&mut Vec<[f64; 3]>>,
@@ -118,7 +118,7 @@ pub fn stretching(
 
 /// Bending energy of hinge `h`; adds its gradient when given.
 pub fn bending(
-    cloth: &Cloth,
+    cloth: &ClothModel,
     x: &[[f64; 3]],
     h: usize,
     gradient: Option<&mut Vec<[f64; 3]>>,

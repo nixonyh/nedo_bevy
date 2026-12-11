@@ -30,7 +30,7 @@ struct Params {
     n: u32,
     parts: u32,
     tiles: u32,
-    pad: u32,
+    max_log_scale: f32,
 }
 
 /// Packed weights with the norm affines folded into the next layer,
@@ -134,10 +134,66 @@ fn bias_name(name: &str) -> &'static str {
     }
 }
 
+/// How exactly the network is evaluated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Precision {
+    /// 32 bits, as upstream.
+    #[default]
+    Full,
+    /// Weights and hidden layers in 16 bits, and an approximate GELU.
+    /// [`Precision::Full`] on a device without
+    /// [`wgpu::Features::SHADER_F16`].
+    Half,
+}
+
+impl Precision {
+    fn supported(self, device: &wgpu::Device) -> Self {
+        if device.features().contains(wgpu::Features::SHADER_F16) {
+            self
+        } else {
+            Self::Full
+        }
+    }
+
+    /// Bytes of a vec4 of the hidden layers.
+    fn vec4_bytes(self) -> usize {
+        match self {
+            Self::Full => 16,
+            Self::Half => 8,
+        }
+    }
+
+    fn weights(self, values: &[f32]) -> Vec<u8> {
+        match self {
+            Self::Full => {
+                bytemuck::cast_slice::<f32, u8>(values).to_vec()
+            }
+            Self::Half => values
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_ne_bytes())
+                .collect::<Vec<_>>(),
+        }
+    }
+}
+
 /// The WGSL source with the weight offsets and graph bound.
-pub fn shader_source(packed: &PackedWeights) -> String {
+pub fn shader_source(
+    packed: &PackedWeights,
+    precision: Precision,
+) -> String {
+    let (types, gelu) = match precision {
+        Precision::Full => (
+            "alias real = f32;\nalias real4 = vec4<f32>;\n",
+            include_str!("../shaders/gelu.wgsl"),
+        ),
+        Precision::Half => (
+            "enable f16;\nalias real = f16;\nalias real4 = \
+             vec4<f16>;\n",
+            include_str!("../shaders/gelu_fast.wgsl"),
+        ),
+    };
     format!(
-        "{}const MAX_DEGREE: u32 = {MAX_DEGREE}u;\n{}",
+        "{types}{}const MAX_DEGREE: u32 = {MAX_DEGREE}u;\n{gelu}\n{}",
         packed.wgsl(),
         include_str!("../shaders/network.wgsl")
     )
@@ -168,12 +224,16 @@ pub struct GpuNetwork {
 
 impl GpuNetwork {
     /// Uploads the weights and graph and builds the pipelines.
+    /// `max_scale` caps the learned step scale, in metres.
     pub fn new(
         device: &wgpu::Device,
         weights: &Weights,
         graph: &MeshGraph,
         pinned: &[bool],
+        precision: Precision,
+        max_scale: Option<f32>,
     ) -> Self {
+        let precision = precision.supported(device);
         let n = graph.vertices();
         assert_eq!(pinned.len(), n);
         assert!(graph.max_degree() <= MAX_DEGREE);
@@ -207,13 +267,13 @@ impl GpuNetwork {
                 n: n as u32,
                 parts,
                 tiles,
-                pad: 0,
+                max_log_scale: max_scale.map_or(f32::MAX, f32::ln),
             }),
             wgpu::BufferUsages::UNIFORM,
         );
         let packed_weights = init(
             "network weights",
-            bytemuck::cast_slice::<f32, u8>(&packed.data),
+            &precision.weights(&packed.data),
             wgpu::BufferUsages::STORAGE,
         );
         let mut graph_data = pinned
@@ -240,7 +300,14 @@ impl GpuNetwork {
             bytemuck::cast_slice::<f32, u8>(&scratch_data),
             storage,
         );
-        let activations = zeros("network activations", 2 * 24 * n);
+        let activations =
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("network activations"),
+                size: (2 * 24 * n.max(1) * precision.vec4_bytes())
+                    as u64,
+                usage: storage,
+                mapped_at_creation: false,
+            });
         let output = zeros("network output", 2 * n);
 
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -310,7 +377,7 @@ impl GpuNetwork {
             wgpu::ShaderModuleDescriptor {
                 label: Some("network"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Owned(
-                    shader_source(&packed),
+                    shader_source(&packed, precision),
                 )),
             },
         );

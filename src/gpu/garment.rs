@@ -7,8 +7,8 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::body::Bvh;
-use crate::cloth::Cloth;
-use crate::gpu::network::GpuNetwork;
+use crate::cloth::ClothModel;
+use crate::gpu::network::{GpuNetwork, Precision};
 use crate::gpu::solver::incidence;
 use crate::gpu::{GpuTimer, groups};
 use crate::graph::MeshGraph;
@@ -23,8 +23,13 @@ pub const CAP_EE: u32 = 192;
 
 const CELLS: usize = 262_144;
 const BLOCKS: usize = 256;
-const STATE_REGIONS: usize = 13;
+const STATE_REGIONS: usize = 15;
+/// Most steps of one [`GpuGarment::record_steps`].
+pub const MAX_STEPS: usize = 32;
 const FLAGS: usize = 16;
+/// Deepest penetration of an open body that counts as contact. A
+/// point on the far side of a hole reads as much deeper.
+const MAX_DEPTH: f32 = 0.02;
 
 /// Search slots of the indirect argument buffer.
 const ARG_N: u64 = 0;
@@ -34,6 +39,9 @@ const ARG_CELLS: u64 = 3;
 const ARG_F: u64 = 4;
 const ARG_E: u64 = 5;
 const ARG_ONE: u64 = 6;
+
+/// A [`GarmentConfig::body_min_gap`] that no contact reaches.
+const UNLIMITED_GAP: f32 = -1.0e8;
 
 /// Flags read back for reporting, see garment.wgsl.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +61,7 @@ pub struct GarmentConfig {
     pub body_radius: f32,
     pub body_stiffness: f32,
     pub body_friction: f32,
+    /// Zero turns cloth contact off.
     pub cloth_radius: f32,
     pub cloth_stiffness: f32,
     pub cloth_friction: f32,
@@ -64,6 +73,11 @@ pub struct GarmentConfig {
     /// closest face normal instead of a parity ray, for a body that
     /// is not closed.
     pub body_sign_by_normal: bool,
+    pub precision: Precision,
+    /// Gap below which the body pushes no harder. The force on cloth
+    /// pinched between two parts of a body has no bound otherwise,
+    /// and drowns every other one.
+    pub body_min_gap: f32,
 }
 
 impl GarmentConfig {
@@ -82,6 +96,8 @@ impl GarmentConfig {
             edge_epsilon: 1e-5,
             dat_gamma: 0.85,
             body_sign_by_normal: false,
+            precision: Precision::Full,
+            body_min_gap: UNLIMITED_GAP,
         }
     }
 
@@ -101,6 +117,8 @@ impl GarmentConfig {
             edge_epsilon: 1e-5,
             dat_gamma: 0.85,
             body_sign_by_normal: false,
+            precision: Precision::Full,
+            body_min_gap: UNLIMITED_GAP,
         }
     }
 
@@ -120,6 +138,8 @@ impl GarmentConfig {
             edge_epsilon: 1e-5,
             dat_gamma: 0.85,
             body_sign_by_normal: false,
+            precision: Precision::Full,
+            body_min_gap: UNLIMITED_GAP,
         }
     }
 }
@@ -134,7 +154,7 @@ struct Params {
     body_vertices: u32,
     body_faces: u32,
     nodes: u32,
-    pad0: u32,
+    spheres: u32,
     dt: f32,
     gravity: f32,
     mu: f32,
@@ -153,11 +173,14 @@ struct Params {
     dat_radius: f32,
     cull_radius: f32,
     sign_by_normal: f32,
-    pad1: [f32; 2],
+    max_depth: f32,
+    sphere_base: u32,
     topo_edges: u32,
     topo_elements: u32,
     topo_faces: u32,
     topo_edge_list: u32,
+    body_min_gap: f32,
+    pad: [f32; 3],
 }
 
 /// Body frames and blend weights of one step.
@@ -207,7 +230,7 @@ struct Level {
 }
 
 /// Entry points of garment.wgsl and elastic.wgsl.
-const STAGES: [&str; 30] = [
+const STAGES: [&str; 31] = [
     "body_interp",
     "body_query",
     "predict",
@@ -238,6 +261,7 @@ const STAGES: [&str; 30] = [
     "pick_reset",
     "pick",
     "pick_finish",
+    "normals",
 ];
 
 fn stage(name: &str) -> usize {
@@ -260,12 +284,18 @@ pub struct Interaction {
 
 /// Inputs of a garment scene.
 pub struct GarmentInputs<'a> {
-    pub cloth: &'a Cloth,
+    pub cloth: &'a ClothModel,
     pub positions: &'a [[f32; 3]],
     pub velocities: &'a [[f32; 3]],
     /// Recorded body vertices per frame.
     pub body_frames: &'a [Vec<[f32; 3]>],
     pub body_triangles: &'a [[u32; 3]],
+    /// Number of collider spheres, placed by
+    /// [`GpuGarment::set_spheres`].
+    pub spheres: usize,
+    /// Spring stiffness in N/m of every vertex towards its pin
+    /// target. Empty for none.
+    pub soft_pins: &'a [f32],
     pub config: GarmentConfig,
     /// The body positions come from [`GpuGarment::set_body`] instead
     /// of `body_frames`, which then only gives the rest pose.
@@ -283,7 +313,13 @@ pub struct GpuGarment {
     pub body: wgpu::Buffer,
     pub atomics: wgpu::Buffer,
     pub pairs: wgpu::Buffer,
+    frames: wgpu::Buffer,
+    /// Byte offset of the spheres in `frames`.
+    sphere_offset: u64,
+    spheres: usize,
     step: wgpu::Buffer,
+    /// The steps of one submission, copied to `step` in turn.
+    steps: wgpu::Buffer,
     interaction: wgpu::Buffer,
     indirect: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -313,8 +349,14 @@ impl GpuGarment {
         let edges_n = cloth.edges.len();
         let hinges_n = cloth.hinges.len();
         let graph = MeshGraph::from_edges(&cloth.edges, n);
-        let network =
-            GpuNetwork::new(device, weights, &graph, &cloth.pinned);
+        let network = GpuNetwork::new(
+            device,
+            weights,
+            &graph,
+            &cloth.pinned,
+            config.precision,
+            Some(0.5 * config.dat_gamma * config.query_radius),
+        );
 
         let bvh =
             Bvh::build(&inputs.body_frames[0], inputs.body_triangles);
@@ -394,18 +436,14 @@ impl GpuGarment {
             state[v] = vec4(p);
             state[3 * n + v] = vec4(p);
             state[4 * n + v] = vec4(p);
+            state[12 * n + v] = vec4(p);
+            state[13 * n + v] = vec4(p);
         }
         for (v, p) in inputs.velocities.iter().enumerate() {
             state[n + v] = vec4(p);
         }
-        for (v, &m) in cloth.mass.iter().enumerate() {
-            state[10 * n + v] = [
-                m as f32,
-                f32::from(u8::from(cloth.pinned[v])),
-                0.0,
-                0.0,
-            ];
-        }
+        state[10 * n..11 * n]
+            .copy_from_slice(&vertex_rows(cloth, inputs.soft_pins));
 
         let mut body_topo = inputs
             .body_triangles
@@ -422,13 +460,15 @@ impl GpuGarment {
                 node.count,
             ]);
         }
-        let frames = inputs
+        let mut frames = inputs
             .body_frames
             .iter()
             .flatten()
             .flatten()
             .copied()
             .collect::<Vec<f32>>();
+        let sphere_offset = (4 * frames.len()) as u64;
+        frames.resize(frames.len() + 8 * inputs.spheres, 0.0);
 
         let prims = faces_n + n + edges_n;
         let ints_len = 3 * (CELLS + 1) + 2 * prims + 3 * BLOCKS + n;
@@ -450,7 +490,7 @@ impl GpuGarment {
             body_vertices: body_vertices as u32,
             body_faces: inputs.body_triangles.len() as u32,
             nodes: nodes_n as u32,
-            pad0: 0,
+            spheres: inputs.spheres as u32,
             dt: cloth.physics.dt as f32,
             gravity: cloth.physics.gravity as f32,
             mu: material.tri_ke as f32,
@@ -473,11 +513,17 @@ impl GpuGarment {
             sign_by_normal: f32::from(u8::from(
                 config.body_sign_by_normal,
             )),
-            pad1: [0.0; 2],
+            max_depth: MAX_DEPTH,
+            sphere_base: (3
+                * body_vertices
+                * inputs.body_frames.len())
+                as u32,
             topo_edges: 0,
             topo_elements,
             topo_faces,
             topo_edge_list,
+            body_min_gap: config.body_min_gap,
+            pad: [0.0; 3],
         };
 
         let storage = wgpu::BufferUsages::STORAGE
@@ -509,6 +555,12 @@ impl GpuGarment {
             "garment step",
             16,
             wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST,
+        );
+        let steps_buffer = zeros(
+            "garment steps",
+            16 * MAX_STEPS,
+            wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         );
         let interaction_buffer = zeros(
@@ -769,7 +821,11 @@ impl GpuGarment {
             body: body_buffer,
             atomics,
             pairs,
+            frames: frames_buffer,
+            sphere_offset,
+            spheres: inputs.spheres,
             step: step_buffer,
+            steps: steps_buffer,
             interaction: interaction_buffer,
             indirect,
             bind_group,
@@ -836,9 +892,23 @@ impl GpuGarment {
         queue: &wgpu::Queue,
         targets: &[[f32; 3]],
     ) {
-        assert_eq!(targets.len(), self.vertices);
-        let rows = targets
+        self.set_pin_keyframes(queue, targets, targets);
+    }
+
+    /// Writes the targets of the pinned vertices at the start and the
+    /// end of a keyframe. A step goes to [`Step::next_weight`] of the
+    /// way between them.
+    pub fn set_pin_keyframes(
+        &self,
+        queue: &wgpu::Queue,
+        from: &[[f32; 3]],
+        to: &[[f32; 3]],
+    ) {
+        assert_eq!(from.len(), self.vertices);
+        assert_eq!(to.len(), self.vertices);
+        let rows = from
             .iter()
+            .chain(to)
             .map(|p| [p[0], p[1], p[2], 0.0])
             .collect::<Vec<_>>();
         queue.write_buffer(
@@ -846,6 +916,85 @@ impl GpuGarment {
             self.region(12),
             bytemuck::cast_slice::<[f32; 4], u8>(&rows),
         );
+    }
+
+    /// Writes the body at the start and the end of a keyframe, for a
+    /// garment made with two body frames. A step blends between them
+    /// by its [`Step`] weights.
+    pub fn set_body_keyframes(
+        &self,
+        queue: &wgpu::Queue,
+        from: &[[f32; 3]],
+        to: &[[f32; 3]],
+    ) {
+        assert_eq!(from.len(), self.body_vertices);
+        assert_eq!(to.len(), self.body_vertices);
+        for (frame, points) in [from, to].into_iter().enumerate() {
+            let bytes = bytemuck::cast_slice::<[f32; 3], u8>(points);
+            let offset = (frame * bytes.len()) as u64;
+            queue.write_buffer(&self.frames, offset, bytes);
+        }
+    }
+
+    /// Writes the collider spheres, as center and radius, at the
+    /// start and the end of a keyframe.
+    pub fn set_spheres(
+        &self,
+        queue: &wgpu::Queue,
+        from: &[[f32; 4]],
+        to: &[[f32; 4]],
+    ) {
+        assert_eq!(from.len(), self.spheres);
+        assert_eq!(to.len(), self.spheres);
+        for (frame, spheres) in [from, to].into_iter().enumerate() {
+            let bytes = bytemuck::cast_slice::<[f32; 4], u8>(spheres);
+            let offset = (frame * bytes.len()) as u64;
+            queue.write_buffer(
+                &self.frames,
+                self.sphere_offset + offset,
+                bytes,
+            );
+        }
+    }
+
+    /// Writes the spring stiffness in N/m of every vertex towards its
+    /// pin target.
+    pub fn set_soft_pins(
+        &self,
+        queue: &wgpu::Queue,
+        cloth: &ClothModel,
+        stiffness: &[f32],
+    ) {
+        let rows = vertex_rows(cloth, stiffness);
+        queue.write_buffer(
+            &self.state,
+            self.region(10),
+            bytemuck::cast_slice::<[f32; 4], u8>(&rows),
+        );
+    }
+
+    /// Puts the cloth at rest at `positions`. The next step is a
+    /// first step.
+    pub fn reset(&self, queue: &wgpu::Queue, positions: &[[f32; 3]]) {
+        assert_eq!(positions.len(), self.vertices);
+        let rows = positions
+            .iter()
+            .map(|p| [p[0], p[1], p[2], 0.0])
+            .collect::<Vec<_>>();
+        let bytes = bytemuck::cast_slice::<[f32; 4], u8>(&rows);
+        for region in [0, 3, 4, 12, 13] {
+            queue.write_buffer(
+                &self.state,
+                self.region(region),
+                bytes,
+            );
+        }
+        queue.write_buffer(
+            &self.state,
+            self.region(1),
+            &vec![0u8; bytes.len()],
+        );
+        self.network.reset_history(queue);
     }
 
     /// Writes the body frames of the next step.
@@ -885,8 +1034,16 @@ impl GpuGarment {
         self.dispatch(pass, name, groups(self.vertices, size), 1);
     }
 
+    /// Whether the cloth touches itself.
+    fn cloth_contact(&self) -> bool {
+        self.config.cloth_radius > 0.0
+    }
+
     /// Pair search at the candidate if the refresh flag is set.
     fn record_search(&self, pass: &mut wgpu::ComputePass<'_>) {
+        if !self.cloth_contact() {
+            return;
+        }
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_bind_group(1, &self.arm_group, &[]);
         pass.set_pipeline(&self.pipelines[stage("arm")]);
@@ -944,6 +1101,10 @@ impl GpuGarment {
     }
 
     fn record_dat(&self, pass: &mut wgpu::ComputePass<'_>) {
+        if !self.cloth_contact() {
+            self.per_vertex(pass, "dat_apply", 256);
+            return;
+        }
         self.dispatch(
             pass,
             "dat_bounds",
@@ -1039,6 +1200,50 @@ impl GpuGarment {
             self.record_search(pass);
         }
         self.per_vertex(pass, "finish", 256);
+    }
+
+    /// Records several time steps for one submission, then the vertex
+    /// normals.
+    pub fn record_steps(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        steps: &[Step],
+        first_step: bool,
+    ) {
+        assert!(steps.len() <= MAX_STEPS);
+        queue.write_buffer(
+            &self.steps,
+            0,
+            bytemuck::cast_slice::<Step, u8>(steps),
+        );
+        for k in 0..steps.len() {
+            let size = std::mem::size_of::<Step>() as u64;
+            encoder.copy_buffer_to_buffer(
+                &self.steps,
+                k as u64 * size,
+                &self.step,
+                0,
+                size,
+            );
+            self.record_step(
+                &mut encoder.begin_compute_pass(&Default::default()),
+                first_step && k == 0,
+            );
+        }
+        self.record_normals(
+            &mut encoder.begin_compute_pass(&Default::default()),
+        );
+    }
+
+    /// Records the vertex normals at the positions.
+    pub fn record_normals(&self, pass: &mut wgpu::ComputePass<'_>) {
+        self.per_vertex(pass, "normals", 64);
+    }
+
+    /// Index in [`Self::state`] of the first vertex normal.
+    pub fn normals_start(&self) -> usize {
+        14 * self.vertices
     }
 
     /// Phases of [`Self::record_profiled_step`], in timer order.
@@ -1171,6 +1376,27 @@ fn timed<F: FnOnce(&mut wgpu::ComputePass<'_>)>(
         });
     record(&mut pass);
     *index += 1;
+}
+
+/// Mass, hard pin and soft pin stiffness of every vertex.
+fn vertex_rows(
+    cloth: &ClothModel,
+    soft_pins: &[f32],
+) -> Vec<[f32; 4]> {
+    cloth
+        .mass
+        .iter()
+        .zip(&cloth.pinned)
+        .enumerate()
+        .map(|(v, (&mass, &pinned))| {
+            [
+                mass as f32,
+                f32::from(u8::from(pinned)),
+                soft_pins.get(v).copied().unwrap_or(0.0),
+                0.0,
+            ]
+        })
+        .collect::<Vec<_>>()
 }
 
 /// Compressed rows from `(row, value)` entries in order.

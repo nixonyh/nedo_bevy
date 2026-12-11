@@ -59,7 +59,7 @@ impl Default for Physics {
 
 /// Rest geometry of a triangle mesh.
 #[derive(Clone, Debug)]
-pub struct Cloth {
+pub struct ClothModel {
     pub rest: Vec<[f64; 3]>,
     pub faces: Vec<[u32; 3]>,
     /// Sorted unique edges.
@@ -76,7 +76,7 @@ pub struct Cloth {
     pub physics: Physics,
 }
 
-impl Cloth {
+impl ClothModel {
     /// Builds the rest geometry.
     pub fn new(
         rest: Vec<[f64; 3]>,

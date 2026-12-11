@@ -1,7 +1,7 @@
 //! Compares the WGSL energy gradient with the f64 CPU gradient. All
 //! GPU work runs from one test so jobs never overlap.
 
-use nedo_bevy::cloth::Cloth;
+use nedo_bevy::cloth::ClothModel;
 use nedo_bevy::cpu::energy::gradient;
 use nedo_bevy::gpu::Gpu;
 use nedo_bevy::gpu::solver::{GpuSolver, Region};
@@ -15,7 +15,7 @@ fn noise(seed: &mut u64) -> f64 {
 }
 
 pub fn gradient_matches_cpu(gpu: &Gpu) {
-    let cloth = Cloth::hanging_sheet(16);
+    let cloth = ClothModel::hanging_sheet(16);
     let mut seed = 0x2545f4914f6cdd1d;
     let x = cloth
         .rest

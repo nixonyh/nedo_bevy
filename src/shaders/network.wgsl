@@ -1,6 +1,7 @@
 // The learned optimizer as compute passes: reduce, rms, encode, update,
 // finish and apply. The Rust side prepends the weight offsets (OFF_*, in
-// vec4 units) and MAX_DEGREE. Norm affines are folded into the next
+// vec4 units), MAX_DEGREE, the types `real` and `real4` of the hidden
+// layers, and `gelu4`. Norm affines are folded into the next
 // linear layer, so `v` and `hidden` are normalized without affine.
 
 const TILE: u32 = 32u;
@@ -14,11 +15,12 @@ struct Params {
     n: u32,
     parts: u32,
     tiles: u32,
-    pad: u32,
+    // Cap on the log scale. Where moves are clipped it would run away.
+    max_log_scale: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> w: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<real4>;
 // Gradient per vertex in xyz.
 @group(0) @binding(2) var<storage, read> gradient: array<vec4<f32>>;
 // [0, n) last gradient, [n, 2n) last update.
@@ -27,7 +29,7 @@ struct Params {
 // then pool partials, 24 per tile.
 @group(0) @binding(4) var<storage, read_write> scratch: array<vec4<f32>>;
 // [0, 24n) h0, [24n, 48n) normalized h0.
-@group(0) @binding(5) var<storage, read_write> act: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> act: array<real4>;
 // [0, 4n) direction, [4n, 8n) update.
 @group(0) @binding(6) var<storage, read_write> out: array<f32>;
 // [0, n) pinned, [n, 2n + 1) row offsets, then neighbours.
@@ -37,7 +39,7 @@ struct Params {
 // of rows 4q..4q+3. Two buffers at A and B.
 const A: u32 = 0u;
 const B: u32 = 768u;
-var<workgroup> sh: array<vec4<f32>, 1536>;
+var<workgroup> sh: array<real4, 1536>;
 var<workgroup> red: array<vec4<f32>, 192>;
 var<workgroup> red_a: array<f32, 256>;
 var<workgroup> red_b: array<vec2<f32>, 256>;
@@ -61,63 +63,9 @@ fn silu(x: f32) -> f32 {
     return x * s;
 }
 
-fn silu4(x: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(silu(x.x), silu(x.y), silu(x.z), silu(x.w));
-}
-
-// erff from FreeBSD msun s_erff.c, see NOTICE.
-fn erf(x: f32) -> f32 {
-    let ax = abs(x);
-    if ax < 0.84375 {
-        let z = x * x;
-        let r = 1.2837916613e-01 + z * (-3.2504209876e-01 + z * (-2.8481749818e-02
-            + z * (-5.7702702470e-03 + z * -2.3763017452e-05)));
-        let s = 1.0 + z * (3.9791721106e-01 + z * (6.5022252500e-02
-            + z * (5.0813062117e-03 + z * (1.3249473704e-04 + z * -3.9602282413e-06))));
-        return x + x * (r / s);
-    }
-    var y: f32;
-    if ax < 1.25 {
-        let s = ax - 1.0;
-        let p = -2.3621185683e-03 + s * (4.1485610604e-01 + s * (-3.7220788002e-01
-            + s * (3.1834661961e-01 + s * (-1.1089469492e-01 + s * (3.5478305072e-02
-            + s * -2.1663755178e-03)))));
-        let q = 1.0 + s * (1.0642088205e-01 + s * (5.4039794207e-01 + s * (7.1828655899e-02
-            + s * (1.2617121637e-01 + s * (1.3637083583e-02 + s * 1.1984500103e-02)))));
-        y = 8.4506291151e-01 + p / q;
-    } else if ax < 6.0 {
-        let s = 1.0 / (ax * ax);
-        var r: f32;
-        var big: f32;
-        if ax < 2.857142857 {
-            r = -9.8649440333e-03 + s * (-6.9385856390e-01 + s * (-1.0558626175e+01
-                + s * (-6.2375331879e+01 + s * (-1.6239666748e+02 + s * (-1.8460508728e+02
-                + s * (-8.1287437439e+01 + s * -9.8143291473e+00))))));
-            big = 1.0 + s * (1.9651271820e+01 + s * (1.3765776062e+02 + s * (4.3456588745e+02
-                + s * (6.4538726807e+02 + s * (4.2900814819e+02 + s * (1.0863500214e+02
-                + s * (6.5702495575e+00 + s * -6.0424413532e-02)))))));
-        } else {
-            r = -9.8649431020e-03 + s * (-7.9928326607e-01 + s * (-1.7757955551e+01
-                + s * (-1.6063638306e+02 + s * (-6.3756646729e+02 + s * (-1.0250950928e+03
-                + s * -4.8351919556e+02)))));
-            big = 1.0 + s * (3.0338060379e+01 + s * (3.2579251099e+02 + s * (1.5367296143e+03
-                + s * (3.1998581543e+03 + s * (2.5530502930e+03 + s * (4.7452853394e+02
-                + s * -2.2440952301e+01))))));
-        }
-        let z = bitcast<f32>(bitcast<u32>(ax) & 0xffffe000u);
-        y = 1.0 - exp(-z * z - 0.5625) * exp((z - ax) * (z + ax) + r / big) / ax;
-    } else {
-        y = 1.0;
-    }
-    return select(y, -y, x < 0.0);
-}
-
-fn gelu(x: f32) -> f32 {
-    return 0.5 * x * (1.0 + erf(x * 0.70710678118654752));
-}
-
-fn gelu4(x: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(gelu(x.x), gelu(x.y), gelu(x.z), gelu(x.w));
+fn silu4(x: real4) -> real4 {
+    let y = vec4<f32>(x);
+    return real4(vec4<f32>(silu(y.x), silu(y.y), silu(y.z), silu(y.w)));
 }
 
 fn sum4(x: vec4<f32>) -> f32 {
@@ -126,20 +74,20 @@ fn sum4(x: vec4<f32>) -> f32 {
 
 // Four rows of four columns held by one thread.
 struct Block {
-    r0: vec4<f32>,
-    r1: vec4<f32>,
-    r2: vec4<f32>,
-    r3: vec4<f32>,
+    r0: real4,
+    r1: real4,
+    r2: real4,
+    r3: real4,
 }
 
 // Rows 4q..4q+3, columns 4c..4c+3 of `src` times a weight matrix whose
 // row k starts at w[off + k * stride]. `k_len` is a multiple of 8; eight
 // rows are loaded before they are used.
 fn matmul(src: u32, k_len: u32, off: u32, stride: u32, q: u32, c: u32) -> Block {
-    var r0 = vec4<f32>(0.0);
-    var r1 = vec4<f32>(0.0);
-    var r2 = vec4<f32>(0.0);
-    var r3 = vec4<f32>(0.0);
+    var r0 = real4(0.0);
+    var r1 = real4(0.0);
+    var r2 = real4(0.0);
+    var r3 = real4(0.0);
     for (var k = 0u; k < k_len; k += 8u) {
         let wk = off + k * stride + c;
         let sk = src + k * QUADS + q;
@@ -159,38 +107,38 @@ fn matmul(src: u32, k_len: u32, off: u32, stride: u32, q: u32, c: u32) -> Block 
         let a5 = sh[sk + 5u * QUADS];
         let a6 = sh[sk + 6u * QUADS];
         let a7 = sh[sk + 7u * QUADS];
-        r0 = fma(vec4<f32>(a0.x), b0, r0);
-        r1 = fma(vec4<f32>(a0.y), b0, r1);
-        r2 = fma(vec4<f32>(a0.z), b0, r2);
-        r3 = fma(vec4<f32>(a0.w), b0, r3);
-        r0 = fma(vec4<f32>(a1.x), b1, r0);
-        r1 = fma(vec4<f32>(a1.y), b1, r1);
-        r2 = fma(vec4<f32>(a1.z), b1, r2);
-        r3 = fma(vec4<f32>(a1.w), b1, r3);
-        r0 = fma(vec4<f32>(a2.x), b2, r0);
-        r1 = fma(vec4<f32>(a2.y), b2, r1);
-        r2 = fma(vec4<f32>(a2.z), b2, r2);
-        r3 = fma(vec4<f32>(a2.w), b2, r3);
-        r0 = fma(vec4<f32>(a3.x), b3, r0);
-        r1 = fma(vec4<f32>(a3.y), b3, r1);
-        r2 = fma(vec4<f32>(a3.z), b3, r2);
-        r3 = fma(vec4<f32>(a3.w), b3, r3);
-        r0 = fma(vec4<f32>(a4.x), b4, r0);
-        r1 = fma(vec4<f32>(a4.y), b4, r1);
-        r2 = fma(vec4<f32>(a4.z), b4, r2);
-        r3 = fma(vec4<f32>(a4.w), b4, r3);
-        r0 = fma(vec4<f32>(a5.x), b5, r0);
-        r1 = fma(vec4<f32>(a5.y), b5, r1);
-        r2 = fma(vec4<f32>(a5.z), b5, r2);
-        r3 = fma(vec4<f32>(a5.w), b5, r3);
-        r0 = fma(vec4<f32>(a6.x), b6, r0);
-        r1 = fma(vec4<f32>(a6.y), b6, r1);
-        r2 = fma(vec4<f32>(a6.z), b6, r2);
-        r3 = fma(vec4<f32>(a6.w), b6, r3);
-        r0 = fma(vec4<f32>(a7.x), b7, r0);
-        r1 = fma(vec4<f32>(a7.y), b7, r1);
-        r2 = fma(vec4<f32>(a7.z), b7, r2);
-        r3 = fma(vec4<f32>(a7.w), b7, r3);
+        r0 = fma(real4(a0.x), b0, r0);
+        r1 = fma(real4(a0.y), b0, r1);
+        r2 = fma(real4(a0.z), b0, r2);
+        r3 = fma(real4(a0.w), b0, r3);
+        r0 = fma(real4(a1.x), b1, r0);
+        r1 = fma(real4(a1.y), b1, r1);
+        r2 = fma(real4(a1.z), b1, r2);
+        r3 = fma(real4(a1.w), b1, r3);
+        r0 = fma(real4(a2.x), b2, r0);
+        r1 = fma(real4(a2.y), b2, r1);
+        r2 = fma(real4(a2.z), b2, r2);
+        r3 = fma(real4(a2.w), b2, r3);
+        r0 = fma(real4(a3.x), b3, r0);
+        r1 = fma(real4(a3.y), b3, r1);
+        r2 = fma(real4(a3.z), b3, r2);
+        r3 = fma(real4(a3.w), b3, r3);
+        r0 = fma(real4(a4.x), b4, r0);
+        r1 = fma(real4(a4.y), b4, r1);
+        r2 = fma(real4(a4.z), b4, r2);
+        r3 = fma(real4(a4.w), b4, r3);
+        r0 = fma(real4(a5.x), b5, r0);
+        r1 = fma(real4(a5.y), b5, r1);
+        r2 = fma(real4(a5.z), b5, r2);
+        r3 = fma(real4(a5.w), b5, r3);
+        r0 = fma(real4(a6.x), b6, r0);
+        r1 = fma(real4(a6.y), b6, r1);
+        r2 = fma(real4(a6.z), b6, r2);
+        r3 = fma(real4(a6.w), b6, r3);
+        r0 = fma(real4(a7.x), b7, r0);
+        r1 = fma(real4(a7.y), b7, r1);
+        r2 = fma(real4(a7.z), b7, r2);
+        r3 = fma(real4(a7.w), b7, r3);
     }
     return Block(r0, r1, r2, r3);
 }
@@ -199,7 +147,7 @@ fn add(x: Block, y: Block) -> Block {
     return Block(x.r0 + y.r0, x.r1 + y.r1, x.r2 + y.r2, x.r3 + y.r3);
 }
 
-fn add_bias(x: Block, b: vec4<f32>) -> Block {
+fn add_bias(x: Block, b: real4) -> Block {
     return Block(x.r0 + b, x.r1 + b, x.r2 + b, x.r3 + b);
 }
 
@@ -214,18 +162,18 @@ fn gelu_block(x: Block) -> Block {
 // Writes a thread's block transposed into `dst`.
 fn store_t(dst: u32, x: Block, q: u32, c: u32) {
     let base = dst + c * 4u * QUADS + q;
-    sh[base] = vec4<f32>(x.r0.x, x.r1.x, x.r2.x, x.r3.x);
-    sh[base + QUADS] = vec4<f32>(x.r0.y, x.r1.y, x.r2.y, x.r3.y);
-    sh[base + 2u * QUADS] = vec4<f32>(x.r0.z, x.r1.z, x.r2.z, x.r3.z);
-    sh[base + 3u * QUADS] = vec4<f32>(x.r0.w, x.r1.w, x.r2.w, x.r3.w);
+    sh[base] = real4(x.r0.x, x.r1.x, x.r2.x, x.r3.x);
+    sh[base + QUADS] = real4(x.r0.y, x.r1.y, x.r2.y, x.r3.y);
+    sh[base + 2u * QUADS] = real4(x.r0.z, x.r1.z, x.r2.z, x.r3.z);
+    sh[base + 3u * QUADS] = real4(x.r0.w, x.r1.w, x.r2.w, x.r3.w);
 }
 
 // Row `v` of the activations at `base`, or zero past the end.
-fn load_row(base: u32, v: u32, c: u32) -> vec4<f32> {
+fn load_row(base: u32, v: u32, c: u32) -> real4 {
     if v < params.n {
         return act[(base + v) * COLS + c];
     }
-    return vec4<f32>(0.0);
+    return real4(0.0);
 }
 
 fn load_rows(base: u32, row: u32, c: u32) -> Block {
@@ -237,7 +185,7 @@ fn load_rows(base: u32, row: u32, c: u32) -> Block {
     );
 }
 
-fn store_row(base: u32, v: u32, c: u32, x: vec4<f32>) {
+fn store_row(base: u32, v: u32, c: u32, x: real4) {
     if v < params.n {
         act[(base + v) * COLS + c] = x;
     }
@@ -252,7 +200,11 @@ fn store_rows(base: u32, row: u32, c: u32, x: Block) {
 
 // LayerNorm without affine over the 96 channels of each row.
 fn row_norm(x: Block, q: u32, c: u32) -> Block {
-    red[c * QUADS + q] = vec4<f32>(sum4(x.r0), sum4(x.r1), sum4(x.r2), sum4(x.r3));
+    let x0 = vec4<f32>(x.r0);
+    let x1 = vec4<f32>(x.r1);
+    let x2 = vec4<f32>(x.r2);
+    let x3 = vec4<f32>(x.r3);
+    red[c * QUADS + q] = vec4<f32>(sum4(x0), sum4(x1), sum4(x2), sum4(x3));
     workgroupBarrier();
     var total = vec4<f32>(0.0);
     for (var i = 0u; i < COLS; i++) {
@@ -260,9 +212,11 @@ fn row_norm(x: Block, q: u32, c: u32) -> Block {
     }
     let mean = total * (1.0 / 96.0);
     workgroupBarrier();
-    let y = Block(x.r0 - vec4<f32>(mean.x), x.r1 - vec4<f32>(mean.y),
-        x.r2 - vec4<f32>(mean.z), x.r3 - vec4<f32>(mean.w));
-    red[c * QUADS + q] = vec4<f32>(dot(y.r0, y.r0), dot(y.r1, y.r1), dot(y.r2, y.r2), dot(y.r3, y.r3));
+    let y0 = x0 - vec4<f32>(mean.x);
+    let y1 = x1 - vec4<f32>(mean.y);
+    let y2 = x2 - vec4<f32>(mean.z);
+    let y3 = x3 - vec4<f32>(mean.w);
+    red[c * QUADS + q] = vec4<f32>(dot(y0, y0), dot(y1, y1), dot(y2, y2), dot(y3, y3));
     workgroupBarrier();
     var variance = vec4<f32>(0.0);
     for (var i = 0u; i < COLS; i++) {
@@ -270,7 +224,7 @@ fn row_norm(x: Block, q: u32, c: u32) -> Block {
     }
     let inverse = 1.0 / sqrt(variance * (1.0 / 96.0) + vec4<f32>(EPS));
     workgroupBarrier();
-    return Block(y.r0 * inverse.x, y.r1 * inverse.y, y.r2 * inverse.z, y.r3 * inverse.w);
+    return Block(real4(y0 * inverse.x), real4(y1 * inverse.y), real4(y2 * inverse.z), real4(y3 * inverse.w));
 }
 
 @compute @workgroup_size(256)
@@ -377,17 +331,17 @@ fn encode(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: 
         feat[8u * TILE + li] = soft_clip(lu.z, step.z);
     }
     workgroupBarrier();
-    var r0 = vec4<f32>(0.0);
-    var r1 = vec4<f32>(0.0);
-    var r2 = vec4<f32>(0.0);
-    var r3 = vec4<f32>(0.0);
+    var r0 = real4(0.0);
+    var r1 = real4(0.0);
+    var r2 = real4(0.0);
+    var r3 = real4(0.0);
     for (var k = 0u; k < 9u; k++) {
         let base = k * TILE + q * 4u;
         let b = w[OFF_E0 + k * COLS + c];
-        r0 = fma(vec4<f32>(feat[base]), b, r0);
-        r1 = fma(vec4<f32>(feat[base + 1u]), b, r1);
-        r2 = fma(vec4<f32>(feat[base + 2u]), b, r2);
-        r3 = fma(vec4<f32>(feat[base + 3u]), b, r3);
+        r0 = fma(real4(real(feat[base])), b, r0);
+        r1 = fma(real4(real(feat[base + 1u])), b, r1);
+        r2 = fma(real4(real(feat[base + 2u])), b, r2);
+        r3 = fma(real4(real(feat[base + 3u])), b, r3);
     }
     store_t(A, silu_block(add_bias(Block(r0, r1, r2, r3), w[OFF_E0B + c])), q, c);
     workgroupBarrier();
@@ -398,19 +352,19 @@ fn encode(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: 
 }
 
 // Mean of the normalized rows of the neighbours of `v`, itself included.
-fn gather(v: u32, c: u32) -> vec4<f32> {
+fn gather(v: u32, c: u32) -> real4 {
     let n = params.n;
     if v >= n {
-        return vec4<f32>(0.0);
+        return real4(0.0);
     }
     let start = graph[n + v];
     let count = graph[n + v + 1u] - start;
-    var total = vec4<f32>(0.0);
+    var total = real4(0.0);
     for (var j = 0u; j < min(count, MAX_DEGREE); j++) {
         let source = graph[2u * n + 1u + start + j];
         total += act[(n + source) * COLS + c];
     }
-    return total / f32(count);
+    return total / real(count);
 }
 
 fn valid(v: u32) -> f32 {
@@ -434,7 +388,7 @@ fn update(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: 
     store_t(A, row_norm(residual, q, c), q, c);
     workgroupBarrier();
 
-    var mlp = Block(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    var mlp = Block(real4(0.0), real4(0.0), real4(0.0), real4(0.0));
     for (var chunk = 0u; chunk < 4u; chunk++) {
         let t = add_bias(
             matmul(A, 96u, OFF_M0 + chunk * COLS, 4u * COLS, q, c),
@@ -447,8 +401,8 @@ fn update(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: 
     }
     let hidden = row_norm(add(add_bias(mlp, w[OFF_M1B + c]), residual), q, c);
 
-    red[c * QUADS + q] = hidden.r0 * valid(row) + hidden.r1 * valid(row + 1u)
-        + hidden.r2 * valid(row + 2u) + hidden.r3 * valid(row + 3u);
+    red[c * QUADS + q] = vec4<f32>(hidden.r0) * valid(row) + vec4<f32>(hidden.r1) * valid(row + 1u)
+        + vec4<f32>(hidden.r2) * valid(row + 2u) + vec4<f32>(hidden.r3) * valid(row + 3u);
     store_t(A, hidden, q, c);
     workgroupBarrier();
     if q == 0u {
@@ -471,7 +425,7 @@ fn update(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: 
         }
         let v = row0 + r;
         if v < n {
-            out[v * 4u + axis] = tanh_s(total);
+            out[v * 4u + axis] = tanh_s(f32(total));
         }
     }
 }
@@ -504,24 +458,28 @@ fn finish(@builtin(local_invocation_index) li: u32) {
     }
     workgroupBarrier();
     if li < 96u {
-        var acc = w[OFF_S0B + li / 4u][li % 4u];
+        var acc = f32(w[OFF_S0B + li / 4u][li % 4u]);
         for (var k = 0u; k < 96u; k++) {
-            acc = fma(pooled[k], w[OFF_S0 + k * COLS + li / 4u][li % 4u], acc);
+            acc = fma(pooled[k], f32(w[OFF_S0 + k * COLS + li / 4u][li % 4u]), acc);
         }
         pooled[96u + li] = silu(acc);
     }
     workgroupBarrier();
     if li < 3u {
-        var z = w[OFF_S1B][li];
+        var z = f32(w[OFF_S1B][li]);
         for (var k = 0u; k < 96u; k++) {
-            z = fma(pooled[96u + k], w[OFF_S1 + k][li], z);
+            z = fma(pooled[96u + k], f32(w[OFF_S1 + k][li]), z);
         }
         pooled[li] = 2.0 * tanh_s(z * 0.5) - 1.0;
     }
     workgroupBarrier();
     if li == 0u {
         let controller = vec3<f32>(pooled[0], pooled[1], pooled[2]);
-        let log_scale = max(scratch[1].xyz + controller, vec3<f32>(MIN_LOG_SCALE));
+        let log_scale = clamp(
+            scratch[1].xyz + controller,
+            vec3<f32>(MIN_LOG_SCALE),
+            vec3<f32>(params.max_log_scale),
+        );
         scratch[1] = vec4<f32>(log_scale, 0.0);
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use nedo_bevy::cpu::network::{self, History};
 use nedo_bevy::gpu::Gpu;
-use nedo_bevy::gpu::network::{GpuNetwork, vec4s};
+use nedo_bevy::gpu::network::{GpuNetwork, Precision, vec4s};
 use nedo_bevy::graph::MeshGraph;
 use nedo_bevy::weights::Weights;
 use safetensors::{Dtype, SafeTensors};
@@ -137,8 +137,22 @@ pub fn network_matches_cpu(gpu: &Gpu) {
             .0
             .to_vec();
         let graph = MeshGraph::from_edges(&edges, n);
-        let net =
-            GpuNetwork::new(&gpu.device, &weights, &graph, &pinned);
+        let net = GpuNetwork::new(
+            &gpu.device,
+            &weights,
+            &graph,
+            &pinned,
+            Precision::Full,
+            None,
+        );
+        let half = GpuNetwork::new(
+            &gpu.device,
+            &weights,
+            &graph,
+            &pinned,
+            Precision::Half,
+            None,
+        );
         let steps =
             fixture.u32s(&format!("{case}.steps"))[0] as usize;
         for step in 0..steps {
@@ -168,6 +182,21 @@ pub fn network_matches_cpu(gpu: &Gpu) {
                 .iter()
                 .flat_map(|d| [d[0], d[1], d[2]])
                 .collect::<Vec<_>>();
+            if gpu.has_f16() {
+                upload(gpu, &half, &gradient, &history);
+                run(gpu, &half);
+                let output = gpu.read::<[f32; 4]>(&half.output, 0, n);
+                let error = output
+                    .iter()
+                    .flat_map(|d| [d[0], d[1], d[2]])
+                    .zip(&direction)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(
+                    error < 0.05,
+                    "{key}: 16 bits off by {error}"
+                );
+            }
             let h0 = gpu.read::<f32>(&net.activations, 0, 96 * n);
             let log_scale = gpu.read::<f32>(&net.scratch, 4, 3);
             let raw = gpu

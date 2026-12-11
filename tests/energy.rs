@@ -1,6 +1,6 @@
 //! Checks the f64 energy gradient against central finite differences.
 
-use nedo_bevy::cloth::Cloth;
+use nedo_bevy::cloth::ClothModel;
 use nedo_bevy::cpu::energy::{energy, gradient};
 
 /// Deterministic values in [-1, 1).
@@ -13,7 +13,7 @@ fn noise(seed: &mut u64) -> f64 {
 
 #[test]
 fn gradient_matches_finite_differences() {
-    let cloth = Cloth::hanging_sheet(8);
+    let cloth = ClothModel::hanging_sheet(8);
     let mut seed = 0x9e3779b97f4a7c15;
     // Crumple the sheet so every term, including compression, is
     // active.

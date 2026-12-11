@@ -5,9 +5,9 @@ use std::borrow::Cow;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::cloth::Cloth;
+use crate::cloth::ClothModel;
 use crate::gpu::groups;
-use crate::gpu::network::GpuNetwork;
+use crate::gpu::network::{GpuNetwork, Precision};
 use crate::graph::MeshGraph;
 use crate::weights::Weights;
 
@@ -78,15 +78,21 @@ impl GpuSolver {
     pub fn new(
         device: &wgpu::Device,
         weights: &Weights,
-        cloth: &Cloth,
+        cloth: &ClothModel,
         positions: &[[f32; 3]],
         velocities: &[[f32; 3]],
         iterations: usize,
     ) -> Self {
         let n = cloth.vertices();
         let graph = MeshGraph::from_edges(&cloth.edges, n);
-        let network =
-            GpuNetwork::new(device, weights, &graph, &cloth.pinned);
+        let network = GpuNetwork::new(
+            device,
+            weights,
+            &graph,
+            &cloth.pinned,
+            Precision::Full,
+            None,
+        );
         let faces = cloth
             .faces
             .iter()
@@ -369,7 +375,7 @@ impl GpuSolver {
 
 /// Slot offsets per vertex followed by the slots: `3f + corner` for
 /// faces and `3F + 4h + corner` for hinges.
-pub fn incidence(cloth: &Cloth) -> Vec<u32> {
+pub fn incidence(cloth: &ClothModel) -> Vec<u32> {
     let n = cloth.vertices();
     let mut rows = vec![Vec::<u32>::new(); n];
     for (f, face) in cloth.faces.iter().enumerate() {
