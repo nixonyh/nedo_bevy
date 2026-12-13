@@ -44,7 +44,8 @@ struct Params {
     topo_edge_list: u32,
     // Gap below which the body pushes no harder.
     body_min_gap: f32,
-    pad0: f32,
+    // Gap that the body is kept at without fail, if positive.
+    hard_gap: f32,
     pad1: f32,
     pad2: f32,
 }
@@ -306,6 +307,13 @@ fn frame_point(frame: u32, v: u32) -> vec3<f32> {
     return vec3<f32>(body_frames[i], body_frames[i + 1u], body_frames[i + 2u]);
 }
 
+// The body that contact planes are found on. A cloth that the body may not
+// enter is outside of it at the start of the step, but a fast limb can be past
+// the cloth by the end.
+fn query_point(v: u32) -> vec3<f32> {
+    return body_point(v, select(1u, 0u, params.hard_gap > 0.0));
+}
+
 @compute @workgroup_size(256)
 fn body_interp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = gid.x;
@@ -349,7 +357,7 @@ fn bvh_refit(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var j = u32(info.z); j < u32(info.z + info.w); j++) {
             let f = body_face(leaf_face(j));
             for (var k = 0u; k < 3u; k++) {
-                let p = body_point(f[k], 1u);
+                let p = query_point(f[k]);
                 lo = min(lo, p);
                 hi = max(hi, p);
             }
@@ -465,7 +473,7 @@ fn crossings(p: vec3<f32>, ray: vec3<f32>) -> i32 {
         }
         for (var j = u32(info.z); j < u32(info.z + info.w); j++) {
             let f = body_face(leaf_face(j));
-            let hit = ray_hit(body_point(f.x, 1u) - p, body_point(f.y, 1u) - p, body_point(f.z, 1u) - p, ray);
+            let hit = ray_hit(query_point(f.x) - p, query_point(f.y) - p, query_point(f.z) - p, ray);
             if hit < 0 {
                 return -1;
             }
@@ -528,6 +536,14 @@ fn sphere_plane(p: vec3<f32>) -> Plane {
 }
 
 // The plane at the closest point of the body mesh.
+// Along the first side of a face, across it, and along its normal.
+fn face_frame(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> mat3x3<f32> {
+    let side = (b - a) / max(length(b - a), 1.0e-12);
+    let cross_sides = cross(b - a, c - a);
+    let up = cross_sides / max(length(cross_sides), 1.0e-18);
+    return mat3x3<f32>(side, cross(up, side), up);
+}
+
 fn mesh_plane(i: u32, p: vec3<f32>) -> Plane {
     let root_lo = bounds[0].xyz - vec3<f32>(params.cull_radius);
     let root_hi = bounds[1].xyz + vec3<f32>(params.cull_radius);
@@ -542,7 +558,7 @@ fn mesh_plane(i: u32, p: vec3<f32>) -> Plane {
     let hint = bitcast<i32>(ints[hint_slot(i)]);
     if hint >= 0 {
         let f = body_face(u32(hint));
-        let hit = triangle_closest(body_point(f.x, 1u), body_point(f.y, 1u), body_point(f.z, 1u), p);
+        let hit = triangle_closest(query_point(f.x), query_point(f.y), query_point(f.z), p);
         let d = length(p - hit[0]) * 1.001 + 1.0e-4;
         best = min(best, d * d);
     }
@@ -590,9 +606,9 @@ fn mesh_plane(i: u32, p: vec3<f32>) -> Plane {
         for (var j = u32(info.z); j < u32(info.z + info.w); j++) {
             let fid = leaf_face(j);
             let f = body_face(fid);
-            let a = body_point(f.x, 1u);
-            let b = body_point(f.y, 1u);
-            let c = body_point(f.z, 1u);
+            let a = query_point(f.x);
+            let b = query_point(f.y);
+            let c = query_point(f.z);
             let nrm = cross(b - a, c - a);
             let size = sqrt(dot(nrm, nrm));
             if size / (dot(b - a, b - a) + dot(c - a, c - a) + dot(c - b, c - b)) < 1.0e-6 {
@@ -616,9 +632,9 @@ fn mesh_plane(i: u32, p: vec3<f32>) -> Plane {
         return no_plane(p);
     }
     let f = body_face(u32(face));
-    let pa = body_point(f.x, 1u);
-    let pb = body_point(f.y, 1u);
-    let pc = body_point(f.z, 1u);
+    let pa = query_point(f.x);
+    let pb = query_point(f.y);
+    let pc = query_point(f.z);
     let w = 1.0 - uv.x - uv.y;
     let closest = uv.x * pa + uv.y * pb + w * pc;
     let relative = p - closest;
@@ -642,8 +658,18 @@ fn mesh_plane(i: u32, p: vec3<f32>) -> Plane {
     if distance > 1.0e-7 {
         normal = sign * (relative / distance);
     }
-    let motion = (pa - body_point(f.x, 0u)) * uv.x + (pb - body_point(f.y, 0u)) * uv.y + (pc - body_point(f.z, 0u)) * w;
-    return Plane(sign * distance, closest, normal, motion);
+    let qa = body_point(f.x, 1u);
+    let qb = body_point(f.y, 1u);
+    let qc = body_point(f.z, 1u);
+    let motion = (qa - body_point(f.x, 0u)) * uv.x + (qb - body_point(f.y, 0u)) * uv.y + (qc - body_point(f.z, 0u)) * w;
+    if params.hard_gap <= 0.0 {
+        return Plane(sign * distance, closest, normal, motion);
+    }
+    // The plane moves with its face.
+    let local = transpose(face_frame(pa, pb, pc)) * normal;
+    let turned = face_frame(qa, qb, qc) * local;
+    let carried_normal = turned / max(length(turned), 1.0e-12);
+    return Plane(sign * distance, closest + motion, carried_normal, motion);
 }
 
 @compute @workgroup_size(64)
@@ -653,7 +679,8 @@ fn body_query(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let p = carried(i);
-    var plane = mesh_plane(i, p);
+    let query = select(p, state[at(X, i)].xyz, params.hard_gap > 0.0);
+    var plane = mesh_plane(i, query);
     let sphere = sphere_plane(p);
     if sphere.gap < plane.gap {
         plane = sphere;
@@ -682,6 +709,16 @@ fn pin_target(v: u32) -> vec3<f32> {
     return mix(state[at(PIN_FROM, v)].xyz, state[at(PIN_TO, v)].xyz, step.next_weight);
 }
 
+// `p`, moved out of the body if it has to stay out of it.
+fn outside(v: u32, p: vec3<f32>) -> vec3<f32> {
+    if params.hard_gap <= 0.0 {
+        return p;
+    }
+    let normal = state[at(PLANE_NORMAL, v)].xyz;
+    let gap = dot(p - state[at(PLANE_POINT, v)].xyz, normal);
+    return p + clamp(params.hard_gap - gap, 0.0, params.cull_radius) * normal;
+}
+
 @compute @workgroup_size(256)
 fn predict(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = gid.x;
@@ -697,6 +734,9 @@ fn predict(@builtin(global_invocation_id) gid: vec3<u32>) {
         inertial = pin_target(v);
     }
     state[at(INERTIAL, v)] = vec4<f32>(inertial, 0.0);
+    if !pinned(v) {
+        inertial = outside(v, inertial);
+    }
     dat_init(v, start, inertial);
     // Moving on is safe, so only contact planes bound it: those of a body
     // further away are unknown.
@@ -713,6 +753,8 @@ fn propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     var proposed = current + proposal[params.n + v].xyz;
     if pinned(v) {
         proposed = pin_target(v);
+    } else {
+        proposed = outside(v, proposed);
     }
     dat_init(v, current, proposed);
 }
@@ -743,7 +785,10 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if v >= params.n {
         return;
     }
-    let next = pos(v);
+    var next = pos(v);
+    if params.cloth_radius <= 0.0 && !pinned(v) {
+        next = outside(v, next);
+    }
     state[at(V, v)] = vec4<f32>((next - state[at(X, v)].xyz) / params.dt, 0.0);
     state[at(X, v)] = vec4<f32>(next, 0.0);
 }

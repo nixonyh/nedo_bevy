@@ -151,6 +151,21 @@ impl ClothScene {
         )
     }
 
+    /// The authors' Ballet scene with its released settings.
+    pub fn ballet(path: &Path) -> Result<Self, String> {
+        Self::recorded(
+            "Ballet",
+            path,
+            crate::cloth::Material {
+                density: 0.25,
+                tri_ke: 12.0,
+                tri_ka: 22.0,
+                edge_ke: 0.0015,
+            },
+            crate::gpu::garment::GarmentConfig::ballet(),
+        )
+    }
+
     /// A recorded garment and body converted by
     /// `tools/data/convert_scene.py`.
     fn recorded(
@@ -288,6 +303,81 @@ impl ClothScene {
             config: crate::gpu::garment::GarmentConfig::sphere(
                 iterations,
             ),
+        }
+    }
+
+    /// The scene with one of its layers of cloth.
+    pub fn layer(self, layer: u32) -> Self {
+        let kept = (0..self.layers.len())
+            .filter(|&v| self.layers[v] == layer)
+            .collect::<Vec<_>>();
+        let mut index = vec![0; self.layers.len()];
+        for (new, &old) in kept.iter().enumerate() {
+            index[old] = new as u32;
+        }
+        let pick = |values: &[[f32; 3]]| {
+            kept.iter().map(|&v| values[v]).collect::<Vec<_>>()
+        };
+        Self {
+            positions: pick(&self.positions),
+            velocities: pick(&self.velocities),
+            layers: vec![layer; kept.len()],
+            cloth: crate::cloth::ClothModel::new(
+                kept.iter()
+                    .map(|&v| self.cloth.rest[v])
+                    .collect::<Vec<_>>(),
+                self.cloth
+                    .faces
+                    .iter()
+                    .filter(|f| self.layers[f[0] as usize] == layer)
+                    .map(|f| f.map(|v| index[v as usize]))
+                    .collect::<Vec<_>>(),
+                vec![false; kept.len()],
+                self.cloth.material,
+                self.cloth.physics,
+            ),
+            ..self
+        }
+    }
+
+    /// The scene with its cloth remeshed to edges of about `length`
+    /// metres.
+    pub fn remeshed(self, length: f64) -> Self {
+        let posed = self
+            .positions
+            .iter()
+            .map(|p| p.map(f64::from))
+            .collect::<Vec<_>>();
+        let meshed =
+            crate::remesh::remesh(&posed, &self.cloth.faces, length);
+        let rest = meshed
+            .sources
+            .iter()
+            .map(|source| source.position(&self.cloth.rest))
+            .collect::<Vec<_>>();
+        let sample = |values: &[[f32; 3]]| {
+            meshed
+                .sources
+                .iter()
+                .map(|source| source.interpolate(values))
+                .collect::<Vec<_>>()
+        };
+        Self {
+            positions: sample(&self.positions),
+            velocities: sample(&self.velocities),
+            layers: meshed
+                .sources
+                .iter()
+                .map(|s| self.layers[s.corners[0] as usize])
+                .collect::<Vec<_>>(),
+            cloth: crate::cloth::ClothModel::new(
+                rest,
+                meshed.faces,
+                vec![false; meshed.sources.len()],
+                self.cloth.material,
+                self.cloth.physics,
+            ),
+            ..self
         }
     }
 

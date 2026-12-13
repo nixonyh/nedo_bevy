@@ -528,7 +528,7 @@ fn build_cloth(
                 body_triangles: &body_triangles,
                 spheres: 0,
                 soft_pins: &soft_pins(&pins, cloth.pin_stiffness),
-                config: contact(cloth),
+                config: contact(cloth, &posed),
                 external_body: false,
             },
         );
@@ -644,7 +644,7 @@ fn pins_of(
     all
 }
 
-fn contact(cloth: &Cloth) -> GarmentConfig {
+fn contact(cloth: &Cloth, mesh: &PosedMesh) -> GarmentConfig {
     let config = GarmentConfig::two_layers();
     GarmentConfig {
         body_radius: cloth.thickness,
@@ -658,6 +658,11 @@ fn contact(cloth: &Cloth) -> GarmentConfig {
         body_sign_by_normal: true,
         // Cloth gets pinched between colliders.
         body_min_gap: 0.5 * cloth.thickness,
+        // Skinned cloth is carried along with the body.
+        body_hard_gap: match mesh {
+            PosedMesh::Rigid { .. } => 0.6 * cloth.thickness,
+            PosedMesh::Skinned(_) => 0.0,
+        },
         precision: Precision::Half,
         ..config
     }

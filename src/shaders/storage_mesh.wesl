@@ -24,6 +24,8 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec4<f32>,
     @location(1) normal: vec3<f32>,
+    // Distance to the body, to color by.
+    @location(2) gap: f32,
 };
 
 @vertex
@@ -35,6 +37,10 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(p, 1.0));
     out.clip_position = position_world_to_clip(out.world_position.xyz);
     out.normal = positions[offset.y + local].xyz;
+    // The point and the normal of the contact plane.
+    let plane = positions[5u * offset.z + local].xyz;
+    let up = positions[7u * offset.z + local].xyz;
+    out.gap = dot(p - plane, up);
     return out;
 }
 
@@ -47,6 +53,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         let shade = 0.22 + 0.62 * abs(dot(n, key)) + 0.16 * abs(dot(n, fill));
         return vec4<f32>(color.rgb * shade, 1.0);
     }
+    var base = color;
+    if offset.z > 0u {
+        let near = bitcast<f32>(offset.w);
+        base = vec4<f32>(0.12, 0.25, 0.6, 1.0);
+        if in.gap < near {
+            base = mix(vec4<f32>(1.0, 0.45, 0.0, 1.0), vec4<f32>(1.0, 0.9, 0.1, 1.0), saturate(in.gap / near));
+        }
+        if in.gap < 0.0 {
+            base = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+        }
+    }
     var input = pbr_input_new();
     input.frag_coord = in.clip_position;
     input.world_position = in.world_position;
@@ -55,7 +72,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     input.is_orthographic = view.clip_from_view[3].w == 1.0;
     input.V = pbr_functions::calculate_view(in.world_position, input.is_orthographic);
     input.flags = MESH_FLAGS_SHADOW_RECEIVER_BIT;
-    input.material.base_color = color;
+    input.material.base_color = base;
     input.material.perceptual_roughness = 0.85;
     input.material.reflectance = vec3<f32>(0.3);
     let lit = pbr_functions::apply_pbr_lighting(input);

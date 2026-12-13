@@ -45,6 +45,9 @@ pub struct StorageMeshMaterial {
     pub color: LinearRgba,
     /// Index of the first position in x and of the first normal in
     /// y, which is 0 for flat shading without the scene's lights.
+    /// With the number of vertices in z and a distance as the bits
+    /// of an `f32` in w, the state of a garment is colored by its
+    /// gap to the body: yellow within that distance and red inside.
     #[uniform(2)]
     pub offset: UVec4,
 }

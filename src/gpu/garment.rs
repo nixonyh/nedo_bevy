@@ -78,6 +78,9 @@ pub struct GarmentConfig {
     /// pinched between two parts of a body has no bound otherwise,
     /// and drowns every other one.
     pub body_min_gap: f32,
+    /// Gap the body is kept at however fast it moves, in metres.
+    /// Zero leaves that to its stiffness, as upstream.
+    pub body_hard_gap: f32,
 }
 
 impl GarmentConfig {
@@ -98,6 +101,19 @@ impl GarmentConfig {
             body_sign_by_normal: false,
             precision: Precision::Full,
             body_min_gap: UNLIMITED_GAP,
+            body_hard_gap: 0.0,
+        }
+    }
+
+    /// Upstream `examples/configs/ballet.yaml` over `config.yaml`.
+    pub fn ballet() -> Self {
+        Self {
+            body_radius: 0.004,
+            body_stiffness: 1000.0,
+            body_friction: 0.8,
+            cloth_friction: 0.8,
+            query_radius: 0.007,
+            ..Self::two_layers()
         }
     }
 
@@ -119,6 +135,7 @@ impl GarmentConfig {
             body_sign_by_normal: false,
             precision: Precision::Full,
             body_min_gap: UNLIMITED_GAP,
+            body_hard_gap: 0.0,
         }
     }
 
@@ -140,6 +157,7 @@ impl GarmentConfig {
             body_sign_by_normal: false,
             precision: Precision::Full,
             body_min_gap: UNLIMITED_GAP,
+            body_hard_gap: 0.0,
         }
     }
 }
@@ -180,7 +198,8 @@ struct Params {
     topo_faces: u32,
     topo_edge_list: u32,
     body_min_gap: f32,
-    pad: [f32; 3],
+    hard_gap: f32,
+    pad: [f32; 2],
 }
 
 /// Body frames and blend weights of one step.
@@ -317,6 +336,8 @@ pub struct GpuGarment {
     /// Byte offset of the spheres in `frames`.
     sphere_offset: u64,
     spheres: usize,
+    params: Params,
+    params_buffer: wgpu::Buffer,
     step: wgpu::Buffer,
     /// The steps of one submission, copied to `step` in turn.
     steps: wgpu::Buffer,
@@ -523,7 +544,8 @@ impl GpuGarment {
             topo_faces,
             topo_edge_list,
             body_min_gap: config.body_min_gap,
-            pad: [0.0; 3],
+            hard_gap: config.body_hard_gap,
+            pad: [0.0; 2],
         };
 
         let storage = wgpu::BufferUsages::STORAGE
@@ -549,7 +571,8 @@ impl GpuGarment {
         let params_buffer = init(
             "garment params",
             bytemuck::bytes_of(&params),
-            wgpu::BufferUsages::UNIFORM,
+            wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST,
         );
         let step_buffer = zeros(
             "garment step",
@@ -824,6 +847,8 @@ impl GpuGarment {
             frames: frames_buffer,
             sphere_offset,
             spheres: inputs.spheres,
+            params,
+            params_buffer,
             step: step_buffer,
             steps: steps_buffer,
             interaction: interaction_buffer,
@@ -843,6 +868,29 @@ impl GpuGarment {
                 .map(|&(start, end)| end - start)
                 .collect::<Vec<_>>(),
         }
+    }
+
+    /// Changes how far the body keeps the cloth: where it starts to
+    /// push, and the gaps of [`GarmentConfig::body_min_gap`] and
+    /// [`GarmentConfig::body_hard_gap`].
+    pub fn set_body_gaps(
+        &mut self,
+        queue: &wgpu::Queue,
+        radius: f32,
+        min_gap: f32,
+        hard_gap: f32,
+    ) {
+        self.config.body_radius = radius;
+        self.config.body_min_gap = min_gap;
+        self.config.body_hard_gap = hard_gap;
+        self.params.body_radius = radius;
+        self.params.body_min_gap = min_gap;
+        self.params.hard_gap = hard_gap;
+        queue.write_buffer(
+            &self.params_buffer,
+            0,
+            bytemuck::bytes_of(&self.params),
+        );
     }
 
     /// Writes the mouse ray of the next frame.
