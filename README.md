@@ -4,6 +4,9 @@ Real-time cloth for [Bevy](https://bevy.org), simulated entirely on the GPU.
 
 ![A curtain draped over a ball](docs/images/simple.png)
 
+**[Try it in your browser](https://nixonyh.github.io/nedo_bevy/)**. It needs
+WebGPU: a recent Chrome or Edge on desktop, or Safari 26.
+
 Add the plugin, put `Cloth` on a mesh, and it behaves like fabric. It works on
 skinned characters too, and looks the way your `StandardMaterial` does.
 
@@ -89,6 +92,13 @@ You need [Rust](https://rustup.rs).
 ```sh
 cargo run --release --example simple
 cargo run --release --example nedo_app
+```
+
+The browser demo is in `web/`. With
+[trunk](https://trunkrs.dev) installed:
+
+```sh
+cd web && trunk serve --release
 ```
 
 `simple` is the curtain above. `nedo_app` has the scenes of the original

@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nedo_bevy · learned cloth on WebGPU</title>
+  <meta name="description" content="Real-time cloth simulated by a learned optimizer (NeDO), running entirely on your GPU with WebGPU, Rust and Bevy.">
+  <link data-trunk rel="rust" href="Cargo.toml" data-bin="nedo_web" data-wasm-opt="z" />
+  <link data-trunk rel="css" href="style.css" />
+  <link data-trunk rel="copy-file" href="favicon.svg" />
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <canvas id="scene" tabindex="0"></canvas>
+
+  <header class="card title">
+    <h1>nedo_bevy</h1>
+    <p>Real-time cloth from a <em>learned</em> optimizer, simulated entirely on your GPU in the browser with WebGPU.</p>
+    <details>
+      <summary>How it works</summary>
+      <p>
+        Cloth is usually simulated by solving the same equations over and over until they settle.
+        Here a small neural network, trained by the authors of
+        <a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a>,
+        has learned to get there in five steps. Every step runs as WebGPU compute shaders:
+        contact with the colliders, the network, and a collision projection that keeps the cloth
+        from passing through them. The CPU only sends where the colliders are.
+      </p>
+      <p>
+        It is a Rust port to <a href="https://bevy.org" target="_blank" rel="noopener">Bevy</a> and wgpu, usable as a plugin:
+        put <code>Cloth</code> on a mesh and it behaves like fabric.
+      </p>
+    </details>
+    <nav>
+      <a href="https://github.com/nixonyh/nedo_bevy" target="_blank" rel="noopener">Source</a>
+      <a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO paper</a>
+    </nav>
+  </header>
+
+  <aside class="card panel" id="panel">
+    <div class="group">
+      <span class="label">Scene</span>
+      <div class="segmented" role="tablist">
+        <button data-scene="0" class="on">Curtain</button>
+        <button data-scene="1">Drape</button>
+        <button data-scene="2">Hammock</button>
+      </div>
+      <p class="hint" id="scene-hint">Drag the ball through the curtain.</p>
+    </div>
+
+    <div class="group">
+      <label class="label" for="spacing">Resolution <output id="spacing-out"></output></label>
+      <input id="spacing" type="range" min="0" max="4" step="1" value="2">
+      <div class="ticks"><span>coarse</span><span>fine</span></div>
+    </div>
+
+    <div class="group">
+      <label class="label" for="bending">Stiffness <output id="bending-out"></output></label>
+      <input id="bending" type="range" min="0" max="3" step="1" value="2">
+      <div class="ticks"><span>silk</span><span>canvas</span></div>
+    </div>
+
+    <div class="group toggles">
+      <label><input type="checkbox" id="auto" checked> Move on its own</label>
+      <label><input type="checkbox" id="self" checked> Self-collision <span class="muted">(slower)</span></label>
+      <label><input type="checkbox" id="slow"> Slow motion</label>
+    </div>
+
+    <div class="buttons">
+      <button id="pause">Pause</button>
+      <button id="reset">Start again</button>
+    </div>
+  </aside>
+
+  <footer class="card stats" id="stats">
+    <div><b id="s-vertices">–</b><span>vertices</span></div>
+    <div><b id="s-faces">–</b><span>triangles</span></div>
+    <div><b id="s-fps">–</b><span>fps</span></div>
+    <div><b id="s-rate">–</b><span>steps / s</span></div>
+    <p class="muted" id="s-adapter"></p>
+  </footer>
+
+  <p class="controls-hint">Drag the ball · drag anywhere else to turn · scroll to zoom</p>
+
+  <div class="overlay" id="loading">
+    <div class="spinner"></div>
+    <p>Compiling shaders and building the cloth…</p>
+  </div>
+
+  <div class="overlay hidden" id="unsupported">
+    <div class="card">
+      <h2>WebGPU is not available</h2>
+      <p id="unsupported-why">This demo needs WebGPU, with compute shaders on your GPU.</p>
+      <p>Try a recent Chrome or Edge on desktop, or Safari 26. On Linux, Chrome needs WebGPU turned on in <code>chrome://flags</code>.</p>
+      <p><a href="https://github.com/nixonyh/nedo_bevy" target="_blank" rel="noopener">See the source and a video instead.</a></p>
+    </div>
+  </div>
+
+  <script>
+    const SPACINGS = [0.04, 0.03, 0.02, 0.015, 0.011];
+    const BENDINGS = [2e-5, 2e-4, 1e-3, 4e-3];
+    const BENDING_NAMES = ["silk", "cotton", "linen", "canvas"];
+    const HINTS = [
+      "Drag the ball through the curtain.",
+      "Drag the ball around under the cloth. “Drop again” drops it from the top.",
+      "Drag the ball down into the hammock.",
+    ];
+    const $ = (id) => document.getElementById(id);
+    let wasm = null;
+    const send = (name, value) => wasm && wasm.send(name, value);
+
+    function fail(why) {
+      $("loading").classList.add("hidden");
+      if (why) $("unsupported-why").textContent = why;
+      $("unsupported").classList.remove("hidden");
+    }
+
+    async function check() {
+      if (!navigator.gpu) return fail("Your browser does not expose WebGPU.");
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+      if (!adapter) return fail("Your browser has WebGPU, but found no GPU it can use.");
+    }
+    check();
+
+    function showSpacing() {
+      const s = SPACINGS[$("spacing").value];
+      $("spacing-out").textContent = `${Math.round(s * 1000)} mm`;
+    }
+    function showBending() {
+      $("bending-out").textContent = BENDING_NAMES[$("bending").value];
+    }
+    showSpacing();
+    showBending();
+
+    function wire() {
+      document.querySelectorAll("[data-scene]").forEach((b) => {
+        b.addEventListener("click", () => {
+          document.querySelectorAll("[data-scene]").forEach((o) => o.classList.toggle("on", o === b));
+          const scene = Number(b.dataset.scene);
+          $("scene-hint").textContent = HINTS[scene];
+          $("reset").textContent = scene === 1 ? "Drop again" : "Start again";
+          send("scene", scene);
+          $("auto").checked = true;
+          send("auto", 1);
+        });
+      });
+      $("spacing").addEventListener("input", () => { showSpacing(); send("spacing", SPACINGS[$("spacing").value]); });
+      $("bending").addEventListener("input", () => { showBending(); send("bending", BENDINGS[$("bending").value]); });
+      $("auto").addEventListener("change", (e) => send("auto", e.target.checked ? 1 : 0));
+      $("self").addEventListener("change", (e) => send("self_contact", e.target.checked ? 1 : 0));
+      $("slow").addEventListener("change", (e) => send("slow", e.target.checked ? 1 : 0));
+      $("reset").addEventListener("click", () => send("reset", 1));
+      $("pause").addEventListener("click", () => {
+        const paused = $("pause").dataset.paused === "1";
+        send("pause", paused ? 0 : 1);
+        $("pause").dataset.paused = paused ? "0" : "1";
+        $("pause").textContent = paused ? "Pause" : "Play";
+      });
+      $("scene").addEventListener("contextmenu", (e) => e.preventDefault());
+    }
+
+    function poll() {
+      try {
+        const s = JSON.parse(wasm.stats() || "{}");
+        if (s.ready) $("loading").classList.add("hidden");
+        if (s.vertices !== undefined) {
+          $("s-vertices").textContent = s.vertices.toLocaleString();
+          $("s-faces").textContent = s.faces.toLocaleString();
+          $("s-fps").textContent = Math.round(s.fps);
+          $("s-rate").textContent = Math.round(s.steps * s.speed * (s.paused ? 0 : 1));
+          $("s-adapter").textContent = s.adapter;
+          if ($("auto").checked !== s.auto) $("auto").checked = s.auto;
+        }
+      } catch (_) {}
+      setTimeout(poll, 250);
+    }
+
+    addEventListener("TrunkApplicationStarted", () => {
+      wasm = window.wasmBindings;
+      wire();
+      poll();
+    });
+  </script>
+</body>
+</html>
