@@ -20,6 +20,7 @@ use bevy::input::mouse::{
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::Buffer;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use nedo_bevy::gpu::garment::{GarmentInputs, GpuGarment, Step};
@@ -60,20 +61,26 @@ fn main() {
     scene.config.cloth_radius = 0.0;
     let debug = Debug {
         on: false,
-        buffer: 0.004,
+        buffer: 0.008,
     };
     scene.config.body_radius = debug.buffer + CUSHION;
     scene.config.body_min_gap = 0.5 * debug.buffer;
     scene.config.body_hard_gap = debug.buffer;
     App::new()
         .add_plugins((
-            DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "Dance".into(),
+            // The steps are sent in the main world, which already
+            // runs the next frame while the last one is drawn. The
+            // dress would be drawn a frame ahead of the body.
+            DefaultPlugins
+                .build()
+                .disable::<PipelinedRenderingPlugin>()
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Dance".into(),
+                        ..default()
+                    }),
                     ..default()
                 }),
-                ..default()
-            }),
             StorageMeshPlugin,
         ))
         .insert_resource(ClearColor(Color::srgb(0.16, 0.17, 0.19)))
