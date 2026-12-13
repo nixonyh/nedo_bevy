@@ -12,6 +12,7 @@ bevy = { version = "0.20.1", default-features = false, features = ["std", "3d_be
 bytemuck = { version = "1.25.2", features = ["derive"] }
 half = { version = "2.7.1", default-features = false }
 libm = "0.2.16"
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 pollster = "1.0.3"
 safetensors = "0.8.0"
 sha2 = "0.11.3"

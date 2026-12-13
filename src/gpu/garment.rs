@@ -343,7 +343,8 @@ pub struct GpuGarment {
     steps: wgpu::Buffer,
     interaction: wgpu::Buffer,
     indirect: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    /// The buffers of each pass in [`STAGES`].
+    groups: Vec<wgpu::BindGroup>,
     level_group: wgpu::BindGroup,
     arm_group: wgpu::BindGroup,
     pipelines: Vec<wgpu::ComputePipeline>,
@@ -686,12 +687,6 @@ impl GpuGarment {
                 }
             })
             .collect::<Vec<_>>();
-        let layout = device.create_bind_group_layout(
-            &wgpu::BindGroupLayoutDescriptor {
-                label: Some("garment"),
-                entries: &entries,
-            },
-        );
         let level_layout = device.create_bind_group_layout(
             &wgpu::BindGroupLayoutDescriptor {
                 label: Some("bvh level"),
@@ -725,19 +720,6 @@ impl GpuGarment {
             &pairs,
             &interaction_buffer,
         ];
-        let bind_group =
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("garment"),
-                layout: &layout,
-                entries: &resources
-                    .iter()
-                    .enumerate()
-                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                        binding: binding as u32,
-                        resource: buffer.as_entire_binding(),
-                    })
-                    .collect::<Vec<_>>(),
-            });
         let level_group =
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bvh level"),
@@ -768,33 +750,6 @@ impl GpuGarment {
                     resource: indirect.as_entire_binding(),
                 }],
             });
-        let arm_pipeline_layout = device.create_pipeline_layout(
-            &wgpu::PipelineLayoutDescriptor {
-                label: Some("arm"),
-                bind_group_layouts: &[
-                    Some(&layout),
-                    Some(&arm_layout),
-                ],
-                immediate_size: 0,
-            },
-        );
-        let pipeline_layout = device.create_pipeline_layout(
-            &wgpu::PipelineLayoutDescriptor {
-                label: Some("garment"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            },
-        );
-        let refit_layout = device.create_pipeline_layout(
-            &wgpu::PipelineLayoutDescriptor {
-                label: Some("bvh refit"),
-                bind_group_layouts: &[
-                    Some(&layout),
-                    Some(&level_layout),
-                ],
-                immediate_size: 0,
-            },
-        );
         let source = format!(
             "const CAP_VT: u32 = {CAP_VT}u;\nconst CAP_FT: u32 = \
              {CAP_FT}u;\nconst CAP_EE: u32 = {CAP_EE}u;\n{}\n{}",
@@ -804,21 +759,61 @@ impl GpuGarment {
         let module = device.create_shader_module(
             wgpu::ShaderModuleDescriptor {
                 label: Some("garment"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(
+                    &source,
+                )),
             },
         );
+        // Each pass binds only the buffers it uses, as browsers allow
+        // a shader only 10 storage buffers.
+        let used = used_bindings(&source);
+        let mut groups = Vec::new();
         let pipelines = STAGES
             .iter()
             .map(|&entry_point| {
-                let layout = match entry_point {
-                    "bvh_refit" => &refit_layout,
-                    "arm" => &arm_pipeline_layout,
-                    _ => &pipeline_layout,
+                let bindings = &used[entry_point];
+                let layout = device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some(entry_point),
+                        entries: &entries
+                            .iter()
+                            .filter(|e| bindings.contains(&e.binding))
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    },
+                );
+                groups.push(
+                    device.create_bind_group(
+                        &wgpu::BindGroupDescriptor {
+                            label: Some(entry_point),
+                            layout: &layout,
+                            entries: &bindings
+                                .iter()
+                                .map(|&b| wgpu::BindGroupEntry {
+                                    binding: b,
+                                    resource: resources[b as usize]
+                                        .as_entire_binding(),
+                                })
+                                .collect::<Vec<_>>(),
+                        },
+                    ),
+                );
+                let second = match entry_point {
+                    "bvh_refit" => Some(&level_layout),
+                    "arm" => Some(&arm_layout),
+                    _ => None,
                 };
+                let layout = device.create_pipeline_layout(
+                    &wgpu::PipelineLayoutDescriptor {
+                        label: Some(entry_point),
+                        bind_group_layouts: &[Some(&layout), second],
+                        immediate_size: 0,
+                    },
+                );
                 device.create_compute_pipeline(
                     &wgpu::ComputePipelineDescriptor {
                         label: Some(entry_point),
-                        layout: Some(layout),
+                        layout: Some(&layout),
                         module: &module,
                         entry_point: Some(entry_point),
                         // Every workgroup variable is written before
@@ -853,7 +848,7 @@ impl GpuGarment {
             steps: steps_buffer,
             interaction: interaction_buffer,
             indirect,
-            bind_group,
+            groups,
             level_group,
             arm_group,
             pipelines,
@@ -1057,7 +1052,7 @@ impl GpuGarment {
         x: u32,
         y: u32,
     ) {
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, &self.groups[stage(name)], &[]);
         pass.set_pipeline(&self.pipelines[stage(name)]);
         pass.dispatch_workgroups(x, y, 1);
     }
@@ -1068,7 +1063,7 @@ impl GpuGarment {
         name: &str,
         slot: u64,
     ) {
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, &self.groups[stage(name)], &[]);
         pass.set_pipeline(&self.pipelines[stage(name)]);
         pass.dispatch_workgroups_indirect(&self.indirect, 12 * slot);
     }
@@ -1092,7 +1087,7 @@ impl GpuGarment {
         if !self.cloth_contact() {
             return;
         }
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, &self.groups[stage("arm")], &[]);
         pass.set_bind_group(1, &self.arm_group, &[]);
         pass.set_pipeline(&self.pipelines[stage("arm")]);
         pass.dispatch_workgroups(1, 1, 1);
@@ -1133,6 +1128,7 @@ impl GpuGarment {
         let mut index = 0;
         timed(encoder, timer, &mut index, |pass| {
             self.dispatch(pass, "request_search", 1, 1);
+            pass.set_bind_group(0, &self.groups[stage("arm")], &[]);
             pass.set_bind_group(1, &self.arm_group, &[]);
             pass.set_pipeline(&self.pipelines[stage("arm")]);
             pass.dispatch_workgroups(1, 1, 1);
@@ -1185,7 +1181,11 @@ impl GpuGarment {
             );
         }
         for (level, &count) in self.levels.iter().enumerate().rev() {
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(
+                0,
+                &self.groups[stage("bvh_refit")],
+                &[],
+            );
             pass.set_bind_group(
                 1,
                 &self.level_group,
@@ -1465,4 +1465,36 @@ fn csr(
     }
     out.extend(lists.into_iter().flatten());
     out
+}
+
+/// The bindings of group 0 that each entry point of a shader uses.
+fn used_bindings(
+    source: &str,
+) -> std::collections::HashMap<String, Vec<u32>> {
+    let module = naga::front::wgsl::parse_str(source)
+        .expect("the garment shader parses");
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .expect("the garment shader is valid");
+    module
+        .entry_points
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let uses = info.get_entry_point(i);
+            let mut bindings = module
+                .global_variables
+                .iter()
+                .filter(|(handle, _)| !uses[*handle].is_empty())
+                .filter_map(|(_, global)| global.binding.as_ref())
+                .filter(|binding| binding.group == 0)
+                .map(|binding| binding.binding)
+                .collect::<Vec<_>>();
+            bindings.sort_unstable();
+            (entry.name.clone(), bindings)
+        })
+        .collect()
 }
